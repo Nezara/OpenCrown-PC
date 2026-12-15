@@ -466,7 +466,7 @@ Yes. From 1.4 the whole project is open source under the GNU GPL, version 2 or l
 <details>
 <summary><b>Where do I get the latest version?</b></summary>
 
-From [opencrown.net](https://opencrown.net) or the [Releases](https://github.com/Nezara/OpenCrown-PC/releases/latest) page. Once installed, the launcher tells you when a new version is out and updates itself.
+[Releases](https://github.com/Nezara/OpenCrown-PC/releases/latest) page. Once installed, the launcher tells you when a new version is out and updates itself.
 </details>
 
 <details>

@@ -36,8 +36,12 @@ All decoding stays in `backend.cpp`; only the device differs.
   backend, so its VS does not negate y (the GL VS does); both keep targets top row first, uv v = 0 = row 0, scissor y
   from row 0. Its VS also remaps z from GL's [-w, w] to [0, w] so the same primitives are clipped. A draw that samples
   its own target (undefined in GL) samples a copy taken just before it (logged). Present: swapchain mailbox, else
-  immediate, else vsync (the game paces itself). Optional VSync, FSR 1, sharpening and render
-  resolution (details are restricted). Readback (`--shot`, F12): download transfer buffer + fence.
+  immediate, else vsync (the game paces itself); `--vsync` forces vsync and, on a 59-61 Hz display, makes
+  `sceVideoOutWaitVblank` wait for the presents (hle `set_display_sync`, timer fallback when presents stop). Present
+  filters: a scale step (larger rect: `--fsr` = FSR 1 EASU, else bilinear; smaller rect, e.g. 4K into 1440p: box
+  downscale, `downscale.frag`), then `--sharpen S` = RCAS at any size (the scale step renders into an intermediate
+  texture first). `shaders/fsr/` holds AMD's MIT headers; `fsr.vert` because D3D12 rejects a pixel shader that skips
+  the vertex shader's uv. No mipmaps: every texture in DRACRO.CPK has one level (`dcp_tex verify`, 2068 BC7). Readback (`--shot`, F12): download transfer buffer + fence (the target, before any FSR).
 - **OpenGL 3.3** (`gl_device.cpp`): executes each draw at once, as before the split (output byte-identical to the
   pre-split replay). Used for `--renderer gl` and as the automatic fallback: in auto, any SDL GPU failure (no device,
   no swapchain, a shader / pipeline / texture format the driver rejects) is logged as `render: OpenGL fallback:
@@ -61,6 +65,7 @@ All decoding stays in `backend.cpp`; only the device differs.
 - Matrices in VS cb0 are row-major with the translation in elements 3/7. Captured: x/640 - 1/960 on a 1280x720 base.
 
 ## Pixel shaders (confirmed from the game's own GCN binaries)
+The pool entries were disassembled from the eboot with our own GCN decoder (nothing extracted).
 - Sprite PS (perm bits -> 0x79f890): colour = vertex colour (RGBA8/255 x VS cb7) x texture (0x10/0x20) x mask texture
   (0x20, second texture at the mask uv); then, in this order: **factor** (4) `c += f * (avg(rgb) - c)` (desaturate),
   **colour matrix** (2) `c.r = dot(row0.xyz, c) * row0.w` etc. (3 rows of 4 floats), **gradient** (8) two 32-float

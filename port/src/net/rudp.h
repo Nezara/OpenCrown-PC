@@ -43,7 +43,9 @@ int32_t read(int32_t ctx, void* buf, size_t len);
 int32_t write(int32_t ctx, const void* buf, size_t len);
 int32_t terminate(int32_t ctx);
 
-// Side datagrams (Carrier::send_side). side_broadcast returns the number of peers it went to.
+// Side datagrams (ours, beside the game's stream; Carrier::send_side): unreliable, at most Carrier::kSideMax bytes,
+// for state resent until it changes. The handler runs on a carrier I/O thread without the Rudp lock, with the
+// receiving context id (one per connected peer). side_broadcast returns the number of peers it went to.
 using SideHandler = void (*)(int32_t ctx, const uint8_t* data, size_t len);
 void set_side_handler(SideHandler h);  // nullptr = none
 int side_broadcast(const void* buf, size_t len);

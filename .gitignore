@@ -1,8 +1,9 @@
-# Whitelist: only our own code, tools, plan and notes are versioned. No game bytes, assets, eboot or
+# Whitelist: only our own code, tools and notes are versioned. No game bytes, assets, eboot or
 # Ghidra databases ever enter the repo (users supply their own dump).
 /*
 !/.gitignore
 !/.gitattributes
+!/LICENSE
 !/README.md
 !/docs/
 !/notes/
@@ -18,11 +19,8 @@
 /android-port/build*/
 /android-port/vita_data/
 /android-port/mobile_data/
-/Work/tools/paths.local.ps1
 *.log
 .env
-/notes/raw/
 __pycache__/
 *.pyc
 dist/
-/android-port/vita_data/

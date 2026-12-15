@@ -12,6 +12,7 @@
 
 #include "common.h"
 #include "net/carrier.h"
+#include "net/dn_carrier.h"
 #include "net/rudp.h"
 #include "net/upnp.h"
 
@@ -28,6 +29,13 @@ uint16_t bswap16(uint16_t v) { return uint16_t((v >> 8) | (v << 8)); }
 // ---- libSceNet ----
 DCP_SYSV int32_t sceNetInit() {
     net::upnp::install_hook();  // UPnP mapping of the P2P port at bind (net.md 11.2); no network until then
+    // On the DCP PC port's lobby the P2P transport is its 'DN' format (net/dn_carrier.h); else UdpCarrier ('DC').
+    if (const char* d = std::getenv("DCP_LOBBY_DIALECT"); d && std::strcmp(d, "saulob") == 0)
+        net::set_carrier_factory([](uint16_t port, net::CarrierSink* sink) {
+            net::DnCarrierOptions o;
+            o.port = port;
+            return net::make_dn_carrier(o, sink);
+        });
     return kOk;
 }
 DCP_SYSV int32_t sceNetTerm() { return kOk; }

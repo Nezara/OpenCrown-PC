@@ -73,7 +73,10 @@ public:
         virtual void prepare(void* cmd) = 0;              // SDL_GPUCommandBuffer*, outside any pass
         virtual void render(void* cmd, void* pass) = 0;   // inside the swapchain render pass
     };
+    // Present filters (GpuDevice only; GL stays bilinear): fsr = FSR 1 EASU when the window rect is larger than the
+    // target; sharpness = RCAS sharpening in stops (0 = sharpest, each +1 halves it), < 0 = off.
     virtual void set_upscaler(bool, float) {}
+    // False if nothing reached the window (no swapchain image: minimised / occluded, or a hidden run).
     virtual bool present(TexId t, int tw, int th, int w, int h, Overlay* overlay) = 0;
 };
 

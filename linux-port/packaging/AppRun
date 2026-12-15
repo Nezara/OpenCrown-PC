@@ -1,4 +1,9 @@
 #!/bin/sh
-# AppImage entry: the launcher starts dcp_run from its own folder (usr/bin).
+# AppImage entry: the launcher starts dcp_run (and the Custom Sprite editor) from its own folder (usr/bin).
+# --custom-sprite [args]: the Custom Sprite editor instead of the launcher.
 HERE="$(dirname "$(readlink -f "$0")")"
+if [ "$1" = "--custom-sprite" ]; then
+    shift
+    exec "$HERE/usr/bin/custom-sprite" "$@"
+fi
 exec "$HERE/usr/bin/opencrown-launcher" "$@"

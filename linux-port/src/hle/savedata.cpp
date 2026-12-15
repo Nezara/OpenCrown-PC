@@ -1,5 +1,5 @@
 // libSceSaveData: directory-backed save data. Each save directory (e.g. SAVEDATA00) is a host folder under
-// Config::save_root (PLAN rule 0: ${XDG_DATA_HOME:-~/.local/share}/OpenCrown/saves). Mount2 maps it to "/savedataN",
+// Config::save_root (${XDG_DATA_HOME:-~/.local/share}/OpenCrown/saves). Mount2 maps it to "/savedataN",
 // which the kernel file shims then read/write. The game's SAVEn.DAT payload goes through those shims untouched; this
 // file only adds the sidecars sce_sys/param.bin (raw 0x530 B SceSaveDataParam) and sce_sys/icon0.png.
 // Struct layouts follow the SDK headers (as also documented by shadPS4); offsets are noted where they are read.

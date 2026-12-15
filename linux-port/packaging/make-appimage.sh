@@ -1,5 +1,6 @@
 #!/bin/sh
-# Builds dist/OpenCrown-<version>-x86_64.AppImage (launcher + dcp_run, no game files) + its .zsync and dist/README.txt.
+# Builds dist/OpenCrown-<version>-x86_64.AppImage (launcher + dcp_run + custom-sprite editor, no game files) + its
+# .zsync and dist/README.txt.
 # Upload the AppImage and the .zsync with the release.
 # Run on Ubuntu 22.04 (glibc 2.35 is then the minimum on the player's side; SteamOS 3.5+ is newer). Needs the build.sh
 # packages plus file + desktop-file-utils. appimagetool (pinned version, SHA-256 checked) is downloaded once into
@@ -19,13 +20,13 @@ deps="$here/build/_deps"  # FetchContent sources, shared with ./build.sh
 if [ -z "$CXX" ] && command -v g++-12 >/dev/null 2>&1; then export CC=gcc-12 CXX=g++-12; fi
 cmake -S "$here" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DFETCHCONTENT_BASE_DIR="$deps" \
     -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" -DOPENCROWN_VERSION_OVERRIDE="${OC_VERSION:-}"
-cmake --build "$build" --target opencrown_launcher dcp_run -j"$(nproc)"
+cmake --build "$build" --target opencrown_launcher dcp_run custom_sprite -j"$(nproc)"
 
 # 2. AppDir.
 app="$build/AppDir"
 rm -rf "$app"
 mkdir -p "$app/usr/bin" "$app/usr/share/doc/opencrown/licenses"
-for b in opencrown-launcher dcp_run; do
+for b in opencrown-launcher dcp_run custom-sprite; do  # custom-sprite: AppRun --custom-sprite or the launcher's button
     cp "$build/$b" "$app/usr/bin/"
     strip "$app/usr/bin/$b"
 done
@@ -42,6 +43,7 @@ cp "$deps/mbedtls-src/LICENSE" "$lic/MbedTLS-Apache-2.0.txt"
 cp "$deps/miniupnpc-src/LICENSE" "$lic/miniupnpc-BSD-3.txt"
 cp "$deps/imgui-src/LICENSE.txt" "$lic/DearImGui-MIT.txt"
 cp "$here/packaging/licenses/AMD-FidelityFX-FSR1-MIT.txt" "$lic/"
+cp "$here/packaging/licenses/OpenCrown-GPL-2.0-or-later.txt" "$lic/"
 cp "$here/packaging/THIRD-PARTY-NOTICES.txt" "$app/usr/share/doc/opencrown/"
 
 # 3. appimagetool (pinned).

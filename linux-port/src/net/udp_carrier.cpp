@@ -35,9 +35,10 @@ constexpr size_t kMaxMessage = 4u << 20;  // reassembly cap
 constexpr uint32_t kWindow = 256;         // DATA datagrams in flight
 constexpr uint32_t kRxWindow = 1024;      // out-of-order datagrams buffered
 constexpr int kMaxRetries = 40;           // timeouts of one fragment, or dark-link timeouts in a row = dead peer
-constexpr uint64_t kMaxRto = 2000;        // backoff cap (ms): the idle timeout notices a dead peer, not the backoff
+constexpr uint64_t kMaxRto = 6000;        // backoff cap (ms): the idle timeout notices a dead peer, not the backoff
 constexpr size_t kRtoBurst = 32;          // fragments resent per timeout while the link is dark
 constexpr uint64_t kStallLogMs = 2000;    // log a link whose oldest unacked fragment / inbound gap is this old
+constexpr uint64_t kNoSampleMs = 500;     // ACKs progressing this long with no RTT sample: the RTO is below the RTT
 
 uint64_t now_ms() {
     return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -79,6 +80,13 @@ struct Conn {
     std::map<uint32_t, Frag> inflight;
     size_t queued = 0;
     double srtt = 100, rttvar = 50;
+    bool sampled = false;       // the first RTT sample replaces the guess above (RFC 6298 2.2)
+    // Karn's rule takes no RTT sample from a retransmitted fragment. When the RTO is shorter than the path RTT every
+    // fragment is resent before its ACK, so the RTO never learns and the link floods itself (bug report 57). So when
+    // ACKs keep making progress with no sample for kNoSampleMs (and 2 RTOs), the time since the first transmission is
+    // used: the RTT itself in that case, an overestimate (later samples correct it) when the first copy was lost.
+    uint64_t sample_ms = 0;     // last RTT sample (or connect)
+    uint64_t flow_ms = 0;       // last ACK that arrived on a dark link: older fragments give no RTT sample
     // Retransmission: per-fragment timers while ACKs make progress. Once none has for a base RTO the link is "dark":
     // one connection timer then resends only the oldest kRtoBurst per (backed-off) timeout, so an outage is not hit
     // with the whole window every time, and hearing from the peer retries at once (probe(); bug report 26).
@@ -131,7 +139,7 @@ public:
         c.peer = peer;
         c.lvport = local_vport;
         c.my_session = new_session();
-        c.start_ms = c.last_rx_ms = now_ms();
+        c.start_ms = c.last_rx_ms = c.sample_ms = now_ms();
         if (get_alt_address(peer.ip_be, peer.port_be, &c.alt.ip_be, &c.alt.port_be))
             std::fprintf(stderr, "UDPC conn %d: also trying the LAN candidate %s:%u\n", c.id,
                          stun::ip_str(c.alt.ip_be).c_str(), ntohs(c.alt.port_be));
@@ -311,10 +319,20 @@ private:
         }
     }
     uint64_t rto(const Conn& c, int retries) const {
-        double base = c.srtt + 4 * c.rttvar;
+        // A steady path drives rttvar to ~0 and the RTO onto the RTT itself; the margin covers timer ticks and jitter.
+        double base = c.srtt + std::max(4 * c.rttvar, c.srtt / 8 + 20);
         if (base < 30) base = 30;
-        if (base > 1000) base = 1000;
+        if (base > 4000) base = 4000;  // long paths (bug report 57: 2.6 s to the lobby) must still get a real RTO
         return std::min(uint64_t(base) << (retries < 6 ? retries : 6), kMaxRto);
+    }
+    static void sample(Conn& c, double r, uint64_t t) {
+        if (!c.sampled) {  // RFC 6298 2.2
+            c.srtt = r, c.rttvar = r / 2, c.sampled = true;
+        } else {
+            c.rttvar = 0.75 * c.rttvar + 0.25 * (r > c.srtt ? r - c.srtt : c.srtt - r);
+            c.srtt = 0.875 * c.srtt + 0.125 * r;
+        }
+        c.sample_ms = t;
     }
     bool dark(const Conn& c, uint64_t t) const { return !c.inflight.empty() && t - c.progress_ms >= rto(c, 0); }
     // Heard from the peer while the link is dark: the path works again, so retry the oldest fragment now instead of
@@ -466,12 +484,20 @@ private:
         case kAck: {
             if (n < kHeader + 8) return;
             uint32_t next = get32(b + kHeader), bits = get32(b + kHeader + 4);
-            size_t progress = 0;
+            size_t progress = 0, samples = 0;
+            double since_first = -1;  // smallest time since the first transmission among retransmitted fragments acked
+            // ACK on a dark link: what was sent before now went into the outage (its age is the outage, not the RTT;
+            // in dark mode most of it was never resent, so Karn alone would take it as a sample).
+            if (dark(*c, t)) c->flow_ms = t;
             auto acked = [&](std::map<uint32_t, Frag>::iterator it) {
-                if (!it->second.resent) {  // Karn: RTT samples only from first transmissions
-                    double r = double(t - it->second.sent_ms);
-                    c->rttvar = 0.75 * c->rttvar + 0.25 * (r > c->srtt ? r - c->srtt : c->srtt - r);
-                    c->srtt = 0.875 * c->srtt + 0.125 * r;
+                if (it->second.first_ms < c->flow_ms) {
+                    // sent into the outage: no sample
+                } else if (!it->second.resent) {  // Karn: RTT samples only from first transmissions
+                    sample(*c, double(t - it->second.sent_ms), t);
+                    ++samples;
+                } else {
+                    double r = double(t - it->second.first_ms);
+                    if (since_first < 0 || r < since_first) since_first = r;
                 }
                 c->queued -= it->second.data.size();
                 ++progress;
@@ -484,6 +510,8 @@ private:
                     auto it = c->inflight.find(next + 1 + i);
                     if (it != c->inflight.end()) acked(it);
                 }
+            if (!samples && since_first >= 0 && t - c->sample_ms >= std::max<uint64_t>(2 * rto(*c, 0), kNoSampleMs))
+                sample(*c, since_first, t);
             if (progress) c->progress_ms = t, c->backoff = 0;
             probe(*c, t);  // an ACK that acked nothing on a dark link
             // Fast retransmit: holes below the highest selectively acked seq are resent without waiting for the RTO

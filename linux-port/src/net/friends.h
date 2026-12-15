@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "net/identity.h"
+#include "net/saulob_dialect.h"
 
 namespace dcp::net {
 
@@ -42,6 +43,10 @@ struct FriendsState {
 // name: the launcher's configured name (online_name() applies the game's rule, "" = the login name).
 FriendsState run_friends_session(const std::string& lobby_url, const std::string& name, const Identity& id,
                                  const FriendsAction& action);
+// Same, in the given lobby dialect (the overload above uses $DCP_LOBBY_DIALECT). On the shared server the friend list is
+// that server's and the hello carries the derived secret / account (saulob_dialect.h).
+FriendsState run_friends_session(const std::string& lobby_url, const std::string& name, const Identity& id,
+                                 const FriendsAction& action, Dialect dialect);
 
 // Text for a lobby error code in the friends context ("" for 0).
 std::string friends_error_text(int32_t err);

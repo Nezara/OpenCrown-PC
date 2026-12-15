@@ -41,6 +41,14 @@ costs, all well inside the daily free allowances:
 - Duration: only while messages are being handled (hibernation); idle sockets are free.
 No other resources (KV, D1, R2, queues) are used.
 
+## Usage stats
+
+`GET /stats` with `Authorization: Bearer <REPORTS_TOKEN>` returns players online now, rooms, unique players and peak
+per UTC day (last 30 days), sessions, messages, estimated Worker / Durable Object requests against the free plan's
+100,000 a day, storage against 5 GB, and the bug-report count. Counting costs one row write per connection, one per
+player per day and one per closed socket (its message count); nothing per message. Each call is one Worker request.
+The request figures are estimates; the Cloudflare dashboard is the truth.
+
 ## Run locally
 
 ```
@@ -57,6 +65,7 @@ Game-side tests against it (from the repo root, Git Bash, port built):
 ```
 DCP_LOBBY_TEST_URL=ws://127.0.0.1:8787/ port/build/test_lobby.exe
 DCP_LOBBY_TLS_INSECURE=1 DCP_LOBBY_TEST_URL=wss://127.0.0.1:8788/ port/build/test_lobby.exe
+DCP_LOBBY=ws://127.0.0.1:8787/ port/tools/dcp_lobby/two_instances.sh <out_dir> <input script>
 ```
 
 `test_lobby` expects an otherwise idle lobby. `DCP_LOBBY_TLS_INSECURE=1` skips certificate checks and is honoured only

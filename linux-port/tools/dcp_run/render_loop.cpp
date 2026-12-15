@@ -55,6 +55,8 @@ bool open_gpu(const RenderOptions& o, SDL_Window** win, SDL_GPUDevice** dev, std
     if (o.window) {
         if (!SDL_ClaimWindowForGPUDevice(*dev, *win)) return undo(std::string("swapchain: ") + SDL_GetError());
         claimed = true;
+        // --vsync: vsync (always supported). Else uncapped like the GL path's swap interval 0 (the game paces itself):
+        // mailbox, else immediate, else vsync.
         SDL_GPUPresentMode mode = SDL_GPU_PRESENTMODE_VSYNC;
         const char* name = "vsync";
         if (o.vsync) {
@@ -75,6 +77,7 @@ bool open_gpu(const RenderOptions& o, SDL_Window** win, SDL_GPUDevice** dev, std
     return true;
 }
 
+// Refresh rate of the display the window is on (0 if unknown).
 double display_hz(SDL_Window* w) {
     const SDL_DisplayMode* m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(w));
     if (!m) return 0;
@@ -83,6 +86,9 @@ double display_hz(SDL_Window* w) {
     return m->refresh_rate;
 }
 
+// --vsync: on a 59-61 Hz display the game's vblank clock follows the presents (hle::set_display_sync), so its 60
+// frames cannot drift against the display's refreshes. At other rates the game keeps its own 60 Hz timer (running it
+// at 120 / 144 Hz would speed the game up). Returns whether the clock is locked.
 bool sync_display(const RenderOptions& o, SDL_Window* w) {
     if (!o.vsync || !o.window) return false;
     const double hz = display_hz(w);
@@ -146,7 +152,7 @@ int run_render_loop(const RenderOptions& o, pthread_t game_thread, void (*finish
     be.set_prompt_bindings(prompt_bindings(o.input_dir.empty() ? dcp::user_dir() : o.input_dir));
     be.set_upscaler(o.fsr, o.sharpness);
     float scale = o.scale;
-    if (o.scale_window && o.window) {
+    if (o.scale_window && o.window) {  // fill the letterbox rect 1:1 (fullscreen: the desktop size)
         int w = 0, h = 0;
         SDL_GetWindowSizeInPixels(win, &w, &h);
         if (w > 0 && h > 0) scale = std::min(float(w) / o.game_w, float(h) / o.game_h);
@@ -229,6 +235,8 @@ int run_render_loop(const RenderOptions& o, pthread_t game_thread, void (*finish
             o.input->update(win);
         }
         if (pthread_tryjoin_np(game_thread, nullptr) == 0) finish(0);  // GNU: non-blocking join
+        // Locked to the display: no new game frame for about a refresh -> show the last picture again, so the game's
+        // vblank clock keeps the display's pace (a late game frame waits for the next refresh, as on hardware).
         auto f = dcp::render::take_frame(locked ? 20 : 50);
         if (!f && !(locked && presented)) continue;
         uint64_t work0 = SDL_GetTicksNS();

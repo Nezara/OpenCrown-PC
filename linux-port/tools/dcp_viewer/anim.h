@@ -21,6 +21,7 @@ struct Affine {  // x' = a*x + c*y + tx ; y' = b*x + d*y + ty
 struct DrawVert { float x, y, u, v; uint8_t rgba[4]; };
 struct DrawPart {
     int texture = -1;  // FTX0 child index, -1 = untextured
+    int id = -1;       // MBS part id
     uint8_t blend = 0;
     std::array<DrawVert, 6> v;  // fan: 0 centre, 1..4 corners, 5 = 1
 };

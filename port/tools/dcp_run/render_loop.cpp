@@ -13,6 +13,9 @@
 #include <vector>
 
 #include "chat_box.h"
+#ifdef DCP_DEV_CAPTURE
+#include "dev_camp.h"
+#endif
 #include "ime_box.h"
 #include "sdl_input.h"
 #include "hle/hle.h"
@@ -54,6 +57,8 @@ bool open_gpu(const RenderOptions& o, SDL_Window** win, SDL_GPUDevice** dev, std
     if (o.window) {
         if (!SDL_ClaimWindowForGPUDevice(*dev, *win)) return undo(std::string("swapchain: ") + SDL_GetError());
         claimed = true;
+        // --vsync: vsync (always supported). Else uncapped like the GL path's swap interval 0 (the game paces itself):
+        // mailbox, else immediate, else vsync.
         SDL_GPUPresentMode mode = SDL_GPU_PRESENTMODE_VSYNC;
         const char* name = "vsync";
         if (o.vsync) {
@@ -74,6 +79,7 @@ bool open_gpu(const RenderOptions& o, SDL_Window** win, SDL_GPUDevice** dev, std
     return true;
 }
 
+// Refresh rate of the display the window is on (0 if unknown).
 double display_hz(SDL_Window* w) {
     const SDL_DisplayMode* m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(w));
     if (!m) return 0;
@@ -82,6 +88,9 @@ double display_hz(SDL_Window* w) {
     return m->refresh_rate;
 }
 
+// --vsync: on a 59-61 Hz display the game's vblank clock follows the presents (hle::set_display_sync), so its 60
+// frames cannot drift against the display's refreshes. At other rates the game keeps its own 60 Hz timer (running it
+// at 120 / 144 Hz would speed the game up). Returns whether the clock is locked.
 bool sync_display(const RenderOptions& o, SDL_Window* w) {
     if (!o.vsync || !o.window) return false;
     const double hz = display_hz(w);
@@ -142,7 +151,7 @@ int run_render_loop(const RenderOptions& o, void* game_thread, void (*finish)(in
     be.set_prompt_bindings(prompt_bindings(o.input_dir.empty() ? dcp::user_dir() : o.input_dir));
     be.set_upscaler(o.fsr, o.sharpness);
     float scale = o.scale;
-    if (o.scale_window && o.window) {
+    if (o.scale_window && o.window) {  // fill the letterbox rect 1:1 (fullscreen: the desktop size)
         int w = 0, h = 0;
         SDL_GetWindowSizeInPixels(win, &w, &h);
         if (w > 0 && h > 0) scale = std::min(float(w) / o.game_w, float(h) / o.game_h);
@@ -181,6 +190,9 @@ int run_render_loop(const RenderOptions& o, void* game_thread, void (*finish)(in
     size_t next_prompt_event = 0;
 
     size_t next_shot = 0;
+#ifdef DCP_DEV_CAPTURE
+    bool capture_next = false;
+#endif
     // F1: frame stats in the window title (game flips/s, mean flip interval, host replay+present cost per frame).
     const bool stats_log = std::getenv("DCP_STATS") != nullptr;  // stats on from the start, also written to stderr
     bool stats = stats_log;
@@ -201,12 +213,23 @@ int run_render_loop(const RenderOptions& o, void* game_thread, void (*finish)(in
                 stat_t0 = SDL_GetTicksNS(), stat_flips = stat_work = stat_draws = 0;
                 if (!stats) SDL_SetWindowTitle(win, kTitle);
             }
+#ifdef DCP_DEV_CAPTURE
+            // F12 (local dev builds only): the next frame's draw list goes to the log, its picture to captures/.
+            if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F12 && !e.key.repeat) {
+                be.request_dump();
+                capture_next = true;
+            }
+            // F8 (local dev builds only): start a camp round from town on the next game frame (dev_camp.h).
+            if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F8 && !e.key.repeat) dcp::dev_camp::request();
+#endif
         }
         if (o.input) {
             o.input->set_blocked(ime.blocking() || chat.blocking());
             o.input->update(win);
         }
         if (WaitForSingleObject(static_cast<HANDLE>(game_thread), 0) == WAIT_OBJECT_0) finish(0);
+        // Locked to the display: no new game frame for about a refresh -> show the last picture again, so the game's
+        // vblank clock keeps the display's pace (a late game frame waits for the next refresh, as on hardware).
         auto f = dcp::render::take_frame(locked ? 20 : 50);
         if (!f && !(locked && presented)) continue;
         uint64_t work0 = SDL_GetTicksNS();
@@ -234,6 +257,19 @@ int run_render_loop(const RenderOptions& o, void* game_thread, void (*finish)(in
                              path.c_str(), (unsigned long long)f->flip, (unsigned long long)f->vblank, f->draws.size());
                 if (++next_shot == o.shots.size() && !o.window) finish(ok ? 0 : 1);
             }
+#ifdef DCP_DEV_CAPTURE
+            if (capture_next) {
+                capture_next = false;
+                const std::string dir = dcp::user_dir() + "/captures";
+                SDL_CreateDirectory(dir.c_str());
+                const std::string path = dir + "/cap_v" + std::to_string(f->vblank) + ".png";
+                int w, h;
+                auto rgb = be.read_rgb(&w, &h);
+                bool ok = w && dcp::render::write_png(path, w, h, rgb);
+                std::fprintf(stderr, "capture: %s %s (vblank %llu, %zu draws; draw list above)\n", ok ? "wrote" : "FAILED to write",
+                             path.c_str(), (unsigned long long)f->vblank, f->draws.size());
+            }
+#endif
         }
         if (o.window) {
             int w, h;

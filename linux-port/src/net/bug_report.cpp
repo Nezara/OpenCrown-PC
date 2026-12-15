@@ -155,6 +155,11 @@ bool lobby_url_safe_for_secret(const std::string& url) {
     return std::sscanf(host.c_str(), "%d.%d.", &a, &b) == 2 && a == 172 && b >= 16 && b <= 31;
 }
 
+BugReportResult send_bug_report(const std::string& name, const Identity& id, const std::string& text,
+                                const std::string& log, const std::string& version) {
+    return send_bug_report(kReportUrl, name, id, text, log, version);
+}
+
 BugReportResult send_bug_report(const std::string& lobby_url, const std::string& name, const Identity& id,
                                 const std::string& text, const std::string& log, const std::string& version) {
     BugReportResult res;

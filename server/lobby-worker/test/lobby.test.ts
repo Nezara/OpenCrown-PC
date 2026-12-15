@@ -698,6 +698,7 @@ describe("lobby protocol rev 1", () => {
     expect((await get("/reports", "test-token")).headers.get("X-Content-Type-Options")).toBe("nosniff");
     expect((await get("/reports/1", "test-token")).headers.get("X-Content-Type-Options")).toBe("nosniff");
   });
+
   it("seat grace (1.1): verified close keeps the seat, events held, resume retakes it; grace over = disconnect", async () => {
     const sa = secret(), sb = secret();
     const a = await Client.open("198.51.100.50"), b = await Client.open("198.51.100.51");
@@ -758,6 +759,31 @@ describe("lobby protocol rev 1", () => {
     await Promise.all([a2.close(), b3.close(), c.close(), x.close(), u.close()]);
   });
 
+  it("stats: token-protected, online now, unique players per day, messages counted on close", async () => {
+    const get = (token?: string) =>
+      (exports as any).default.fetch("http://lobby/stats", token ? { headers: { Authorization: `Bearer ${token}` } } : {});
+    expect((await get()).status).toBe(403);
+    expect((await get("wrong-token")).status).toBe(403);
+    const before = await (await get("test-token")).json();
+    const a = await Client.open("198.51.100.20"), b = await Client.open("198.51.100.21");
+    await a.hello("StatA", "9801", 1, secret());
+    await b.hello("StatB", "9803", 1);
+    const mid = await (await get("test-token")).json();
+    expect(mid.now.players_online).toBe(before.now.players_online + 2);
+    expect(mid.today.players).toBe(before.today.players + 2);
+    expect(mid.today.connections).toBe(before.today.connections + 2);
+    expect(mid.today.messages).toBe(before.today.messages + 2); // live sockets' counts are included
+    expect(mid.today.peak).toBeGreaterThanOrEqual(2);
+    expect(mid.limits.requests_per_day).toBe(100000);
+    expect(mid.totals.storage_bytes).toBeGreaterThan(0);
+    await a.close();
+    await b.close();
+    const after = await (await get("test-token")).json();
+    expect(after.now.players_online).toBe(before.now.players_online);
+    expect(after.today.messages).toBe(before.today.messages + 2); // flushed to the day on close, not lost
+    expect(after.today.stats_calls).toBe(before.today.stats_calls + 2);
+    expect(after.days[0].day).toBe(after.today.day);
+  });
 });
 
 const lobbyStub = () => (env as any).LOBBY.get((env as any).LOBBY.idFromName("global")) as DurableObjectStub;

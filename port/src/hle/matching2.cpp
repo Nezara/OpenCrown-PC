@@ -59,6 +59,7 @@
 #include <vector>
 
 #include "common.h"
+#include "hle/matching2_saulob.h"
 #include "net/carrier.h"
 #include "net/chat.h"
 #include "net/lobby_client.h"
@@ -133,6 +134,8 @@ struct Pending {
     ReqCb cb = nullptr;
     void* arg = nullptr;
     uint16_t ev = 0;
+    std::string op;       // our op name (the shared lobby's reply is translated back by it)
+    int32_t err = 0;      // g_local_done: the local answer
 };
 
 struct SignalState {
@@ -164,6 +167,7 @@ bool g_link_lost = false;
 std::vector<std::pair<uint16_t, int32_t>> g_ctx_events;  // context events raised by Start/Stop, sent from the pump
 std::vector<Pending> g_local_done;  // requests answered without the lobby (unchanged room data), sent from the pump
 std::string g_last_external;        // last SetRoomDataExternal body sent to the lobby
+std::string g_last_internal;        // last SetRoomDataInternal body (shared lobby only: budget)
 Json g_last_filters;                // filters of the last SearchRoom (an empty result logs why each room missed)
 uint16_t g_reported_port = 0;
 // Public endpoint (net.md 11): what we last told the lobby, and whether that is final for this socket.
@@ -397,6 +401,18 @@ uint32_t issue(Kind k, const std::string& op, Json body, const void* opt, uint16
         p.arg = rd<void*>(opt, 8);
         p.req_id = g_next_req++;
     }
+    p.op = op;
+    if (m2_saulob::active()) {  // shared lobby: their op and fields (or an answer given here)
+        m2_saulob::Out o = m2_saulob::translate(op, body);
+        if (o.local) {
+            p.err = o.local_err;
+            if (p.cb) g_local_done.push_back(p);
+            return p.req_id;
+        }
+        uint32_t rid = lobby().request(o.op, std::move(o.body), urgent);
+        g_pending[rid] = p;
+        return p.req_id;
+    }
     uint32_t rid = lobby().request(op, std::move(body), urgent);
     g_pending[rid] = p;
     return p.req_id;
@@ -415,6 +431,7 @@ void flush_presence_locked() {
 }
 
 Json hello_body() {
+    if (m2_saulob::active()) return m2_saulob::hello_body();
     const NpIdentity& id = np_identity();
     Json h;
     h["proto"] = net::kLobbyProtocol;
@@ -431,10 +448,13 @@ void send_hello_locked() {
     if (g_hello_sent) return;
     g_hello_sent = true;
     const NpIdentity& id = np_identity();
-    g_reported_port = configured_udp_port();
+    const uint16_t udp = configured_udp_port();
+    // Our hello carries the UDP port; the shared lobby's does not (`udp` after every bind tells it).
+    g_reported_port = m2_saulob::active() ? 0 : udp;
+    m2_saulob::install_relay();
     issue(Kind::Hello, "hello", hello_body(), nullptr, 0);
     std::fprintf(stderr, "MATCHING2 hello -> %s as %s (account %llu, udp %u)\n", lobby().url().c_str(),
-                 id.online_id.c_str(), (unsigned long long)id.account_id, g_reported_port);
+                 id.online_id.c_str(), (unsigned long long)id.account_id, udp);
 }
 
 // Reconnect done (seat resumed, or none to resume): let the waiting requests out and re-send what the lobby keeps
@@ -443,7 +463,8 @@ void finish_reconnect_locked() {
     g_link_lost = false;
     lobby().resume_traffic();
     g_reported_port = 0, g_reported_ip.clear(), g_endpoint_inflight = false;
-    g_last_external.clear();
+    g_last_external.clear(), g_last_internal.clear();
+    m2_saulob::on_reconnected();
     g_pres_sent = "/";
     flush_presence_locked();
 }
@@ -612,6 +633,18 @@ DCP_SYSV int32_t sceNpMatching2SetRoomDataInternal(uint16_t, const uint8_t* req,
     b["flag_attr"] = int64_t(rd<uint32_t>(req, 0xc));
     b["bin_internal"] = bin_attrs_json(rd<const uint8_t*>(req, 0x10), rd<uint64_t>(req, 0x18));
     DCP_HLE_LOG("sceNpMatching2SetRoomDataInternal", "%s", b.dump().c_str());
+    if (m2_saulob::active()) {  // the shared lobby bills every write: unchanged repeats are answered here
+        std::string s = b.dump();
+        if (s == g_last_internal) {
+            Pending p;
+            p.kind = Kind::SetInternal, p.ev = kEvSetRoomDataInternal;
+            p.cb = rd<ReqCb>(opt, 0), p.arg = rd<void*>(opt, 8), p.req_id = g_next_req++;
+            g_local_done.push_back(p);
+            if (req_id) *req_id = p.req_id;
+            return kOk;
+        }
+        g_last_internal = s;
+    }
     uint32_t r = issue(Kind::SetInternal, "set_room_internal", b, opt, kEvSetRoomDataInternal);
     if (req_id) *req_id = r;
     return kOk;
@@ -682,7 +715,8 @@ void matching2_pump() {
             void* arg = p.arg;
             uint32_t rq = p.req_id;
             uint16_t ev = p.ev;
-            if (cb) calls.push_back([=] { cb(kCtxId, rq, ev, 0, nullptr, arg); });
+            int32_t err = p.err;
+            if (cb) calls.push_back([=] { cb(kCtxId, rq, ev, err, nullptr, arg); });
         }
         g_local_done.clear();
         if (!g_hello_sent) return;  // never went online: no lobby traffic at all
@@ -692,6 +726,7 @@ void matching2_pump() {
                 if (g_lobby_down) continue;
                 g_link_lost = true;
                 g_endpoint_inflight = false;
+                m2_saulob::on_lost();
                 std::fprintf(stderr, "MATCHING2 lobby link lost, reconnecting (room %llu, member 0x%x)\n",
                              (unsigned long long)g_room, g_me);
                 continue;
@@ -705,7 +740,7 @@ void matching2_pump() {
                 if (g_lobby_down) continue;
                 g_lobby_down = true;
                 g_link_lost = false;
-                g_last_external.clear();
+                g_last_external.clear(), g_last_internal.clear();
                 std::fprintf(stderr, "MATCHING2 lobby link down\n");
                 if (g_room && g_room_cb) {
                     RoomCb cb = g_room_cb;
@@ -727,6 +762,7 @@ void matching2_pump() {
                 if (it == g_pending.end()) continue;
                 Pending p = it->second;
                 g_pending.erase(it);
+                if (m2_saulob::active()) m2_saulob::on_reply(p.op, p.kind == Kind::Hello, m);
                 if (p.kind == Kind::Rehello) {
                     std::fprintf(stderr, "MATCHING2 re-hello %s (err 0x%x)\n", m.err ? "FAILED" : "ok", uint32_t(m.err));
                     if (m.err == 0) {
@@ -785,6 +821,10 @@ void matching2_pump() {
                     }
                     std::fprintf(stderr, "MATCHING2 hello %s (err 0x%x)%s\n", g_hello_ok ? "ok" : "FAILED", uint32_t(m.err),
                                  g_hello_ok ? (" your_ip " + m.body.get("your_ip").as_string()).c_str() : "");
+                    if (!g_hello_ok && m2_saulob::active()) {  // refused sign-in is final there (no retry loop)
+                        g_lobby_down = true;
+                        lobby().shut_down();
+                    }
                     flush_presence_locked();
                     if (g_start_wanted && g_ctx_cb) {
                         CtxCb cb = g_ctx_cb;
@@ -905,6 +945,7 @@ void matching2_pump() {
                 } else {
                     std::fprintf(stderr, "MATCHING2 request %u (event 0x%x) failed: 0x%08x\n", p.req_id, p.ev, uint32_t(m.err));
                     if (p.kind == Kind::SetExternal) g_last_external.clear();  // resend it next time
+                    if (p.kind == Kind::SetInternal) g_last_internal.clear();
                 }
                 ReqCb cb = p.cb;
                 void* arg = p.arg;
@@ -915,6 +956,7 @@ void matching2_pump() {
                 continue;
             }
             // Events
+            if (m2_saulob::active() && !m2_saulob::on_event(m)) continue;  // translated, or not for the game
             const Json& b = m.body;
             uint64_t room = b.get("room_id").as_u64();
             if (room != g_room || !g_room) continue;  // stale (left already)
@@ -984,7 +1026,10 @@ void matching2_pump() {
                     bool lan = lip && lport && net::stun::is_rfc1918(lip);
                     s.local_ip_be = lan ? lip : 0, s.local_port_be = lan ? htons(lport) : 0;
                 }
-                if (id != g_me && port) net::rudp::punch(ip, port);  // open our NAT towards it now (hole punching)
+                if (id != g_me && port && (ip || !m2_saulob::active()))
+                    net::rudp::punch(ip, port);  // open our NAT towards it now (hole punching)
+                if (id != g_me && m2_saulob::active())
+                    m2_saulob::on_signal(b, g_reported_ip.empty() ? g_your_ip : g_reported_ip);
                 std::fprintf(stderr, "MATCHING2 signal: member 0x%x at %s:%lld\n", id, b.get("ip").as_string().c_str(),
                              (long long)b.get("port").as_int());
                 for (const auto& [oid, o] : g_signals)  // two PCs behind one router claiming one port: only one is reachable
@@ -1001,6 +1046,7 @@ void matching2_pump() {
                 bool was = it != g_signals.end() && it->second.delivered;
                 if (it != g_signals.end()) g_signals.erase(it);
                 net::clear_peer_address(id);
+                if (m2_saulob::active()) m2_saulob::on_signal_dead(id);
                 SigCb scb = g_sig_cb;
                 void* sarg = g_sig_arg;
                 if (was && scb) calls.push_back([=] { scb(kCtxId, room, id, kSigEvDead, 0, sarg); });
@@ -1012,6 +1058,19 @@ void matching2_pump() {
         bool endpoint_final = false;
         if (g_hello_ok && !g_lobby_down && !g_link_lost) {
             uint16_t port = net::rudp::bound_port();
+            if (m2_saulob::active()) {
+                // The shared lobby announces a member only after its `udp` report, and wants it again for every new
+                // socket (the game re-binds per room): forget what we told it when the socket or the room changes.
+                static uint16_t s_seen_port = 0;
+                static uint64_t s_seen_room = 0;
+                if (port != s_seen_port || g_room != s_seen_room) {
+                    if (port && (!s_seen_port || g_room != s_seen_room)) {
+                        g_reported_port = 0, g_reported_ip.clear(), g_endpoint_inflight = false;
+                        g_bound_ms = GetTickCount64();
+                    }
+                    s_seen_port = port, s_seen_room = g_room;
+                }
+            }
             if (port && !g_bound_ms) g_bound_ms = GetTickCount64();
             uint32_t pip = 0;
             uint16_t pport = 0;
@@ -1042,6 +1101,7 @@ void matching2_pump() {
                 uint32_t lan = net::stun::default_route_ip();
                 if (!g_lobby_local && lan && net::stun::is_rfc1918(lan))
                     e["local_ip"] = net::stun::ip_str(lan), e["local_port"] = int(port);
+                if (m2_saulob::active()) e["bound_port"] = int(port);  // their `udp.port` is the local one
                 g_endpoint_inflight = true;
                 std::fprintf(stderr, "MATCHING2 endpoint -> %s:%u (local UDP %u, %s)\n",
                              want_ip.empty() ? "<address the lobby sees>" : want_ip.c_str(), want_port, port,
@@ -1050,6 +1110,7 @@ void matching2_pump() {
             }
             endpoint_final = port && !waiting && !g_endpoint_inflight;
         }
+        m2_saulob::sync_room(g_room && !g_lobby_down);  // out of the room: the 'DN' key and peers go
         // Room chat (net/chat.h): what the player typed goes out while we hold a seat and the link is up.
         const bool chat_ok = g_room && g_hello_ok && !g_lobby_down && !g_link_lost;
         net::chat::set_in_room(chat_ok);
@@ -1069,19 +1130,29 @@ void matching2_pump() {
                 // the peer's endpoint stopped changing (its STUN update may follow the join-time signal).
                 if (!endpoint_final || now - s.changed_ms < kSignalSettleMs) continue;
                 s.delivered = true;
-                net::set_peer_address(id, s.ip_be, s.port_be);
+                uint32_t addr_ip = s.ip_be;
+                uint16_t addr_port = s.port_be;
+                if (m2_saulob::active()) {
+                    // The 'DN' carrier finds the peer by this address: the pseudo relay endpoint when the peer has no
+                    // IPv4 endpoint or shares its public ip:port with another member (housemates).
+                    bool shared = false;
+                    for (const auto& [oid, o] : g_signals)
+                        shared |= oid != id && oid != g_me && o.ip_be == s.ip_be && o.port_be == s.port_be;
+                    if (!s.ip_be || shared) addr_ip = m2_saulob::relay_ip_be(), addr_port = m2_saulob::relay_port_be(id);
+                }
+                net::set_peer_address(id, addr_ip, addr_port);
                 // Same public address as ours = probably the same router: also try its LAN address (the public one
                 // needs NAT hairpinning). Different households behind one carrier-grade NAT share a public address
                 // too; then the LAN SYNs go unanswered and the public path is kept.
                 const std::string& mine = g_reported_ip.empty() ? g_your_ip : g_reported_ip;
-                if (s.local_ip_be && !mine.empty() && ip_from(mine) == s.ip_be) {
+                if (!m2_saulob::active() && s.local_ip_be && !mine.empty() && ip_from(mine) == s.ip_be) {
                     net::set_peer_alt(id, s.ip_be, s.port_be, s.local_ip_be, s.local_port_be);
                     std::fprintf(stderr, "MATCHING2 member 0x%x shares our public address; LAN candidate %s:%u\n", id,
                                  net::stun::ip_str(s.local_ip_be).c_str(), ntohs(s.local_port_be));
                 }
-                const uint8_t* ip = reinterpret_cast<const uint8_t*>(&s.ip_be);
+                const uint8_t* ip = reinterpret_cast<const uint8_t*>(&addr_ip);
                 std::fprintf(stderr, "MATCHING2 signaling Established: member 0x%x at %u.%u.%u.%u:%u\n", id, ip[0], ip[1],
-                             ip[2], ip[3], ntohs(s.port_be));
+                             ip[2], ip[3], ntohs(addr_port));
                 SigCb scb = g_sig_cb;
                 void* sarg = g_sig_arg;
                 uint64_t room = g_room;

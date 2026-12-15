@@ -19,6 +19,8 @@
 #include "formats/ftx.h"
 #include "formats/gnm_detile.h"
 #include "device.h"
+#include "element_swap.h"
+#include "sprite_sheet.h"
 #include "png.h"
 #include "prompts.h"
 #include "texwatch.h"
@@ -91,11 +93,14 @@ bool readable(uint64_t a, uint64_t n) {
 
 }  // namespace
 
+static uint64_t swap_generation() { return element_swap_generation() + sprite_sheet_generation(); }
+
 struct Backend::Impl {
     std::unique_ptr<Device> dev;
     std::unordered_map<uint64_t, Target> targets;  // by colour target base address
     // watched: pages write-protected by texwatch, stale when written_since(seq); else stale when the first 512 B change.
-    struct Tex { TexId id = 0; uint64_t last = 0, seq = 0, head = 0; bool watched = false; };
+    // eswap_gen: a Customize / Custom Sprite atlas (element_swap.h, sprite_sheet.h), built for that generation; 0 = not one.
+    struct Tex { TexId id = 0; uint64_t last = 0, seq = 0, head = 0; bool watched = false; uint64_t eswap_gen = 0; };
     std::unordered_map<uint64_t, Tex> texs;        // by T# + content hash
     uint64_t reuploads = 0;
     Prompts prompts;                               // button-prompt glyph swap (prompts.h)
@@ -117,6 +122,8 @@ struct Backend::Impl {
     long dump_flip = std::getenv("DCP_RENDER_DUMP") ? std::atol(std::getenv("DCP_RENDER_DUMP")) : -1;
     uint32_t sprite_ps_perm[64];                   // PS pool index -> sprite permutation bits (0xff = not a sprite PS)
 
+    // Render scale (set_render_scale): every target is created at scale x the game's size. Draws are in clip space and
+    // texel uvs are divided by the game's own texture size, so only the scissor rects need scaling (draw_one).
     float scale = 1;
 
     Target& target(uint64_t base, int w, int h) {
@@ -151,7 +158,9 @@ struct Backend::Impl {
         tiled = formats::gnm_tiled_size(s);
         uint64_t key = fnv(t, 28);
         auto it = texs.find(key);
-        if (it != texs.end()) {  // fast paths: no VirtualQuery, no hashing (hundreds of lookups per frame)
+        // A Customize atlas whose element plan changed since its upload is rebuilt from game memory (element_swap.h).
+        const bool regen = it != texs.end() && it->second.eswap_gen && it->second.eswap_gen != swap_generation();
+        if (it != texs.end() && !regen) {  // fast paths: no VirtualQuery, no hashing (hundreds of lookups per frame)
             Tex& x = it->second;
             if (x.last == frame_no) return x.id;  // already checked this frame
             if (x.watched) {
@@ -170,7 +179,7 @@ struct Backend::Impl {
         uint64_t head = fnv(reinterpret_cast<const void*>(base), tiled < 512 ? tiled : 512);
         if (it != texs.end()) {
             Tex& x = it->second;
-            bool stale = x.watched ? texwatch::written_since(base, tiled, x.seq) : head != x.head;
+            bool stale = regen || (x.watched ? texwatch::written_since(base, tiled, x.seq) : head != x.head);
             x.last = frame_no;
             if (!stale) return x.id;
             if (++reuploads <= 8 || (reuploads & (reuploads - 1)) == 0)
@@ -191,6 +200,12 @@ struct Backend::Impl {
             return 0;
         }
         std::vector<uint8_t> lin = formats::gnm_detile({reinterpret_cast<const uint8_t*>(base), size_t(tiled)}, s);
+        const uint64_t eswap_gen = swap_generation();
+        if (std::getenv("DCP_ESWAP_TRACE") && s.width >= 2048)
+            std::fprintf(stderr, "render: upload %llx %ux%u (%s)\n", (unsigned long long)base, s.width, s.height,
+                         it != texs.end() ? "re-upload" : "new");
+        const bool eswap = element_swap_apply(lin.data(), lin.size(), int(s.width), int(s.height), fmt == TexFormat::BC7) ||
+                           sprite_sheet_apply(lin.data(), lin.size(), int(s.width), int(s.height), fmt == TexFormat::BC7);
         if (!early) watched = texwatch::protect(base, tiled, &seq);  // head-hashed texture: try write tracking again
         TexId id = dev->upload(it != texs.end() ? it->second.id : 0,  // re-upload in place
                                fmt, int(s.width), int(s.height), lin.data(), lin.size(), false);
@@ -201,7 +216,7 @@ struct Backend::Impl {
             if (it != texs.end()) dev->destroy(it->second.id), texs.erase(it);
             return 0;
         }
-        texs[key] = {id, frame_no, seq, head, watched};
+        texs[key] = {id, frame_no, seq, head, watched, eswap ? eswap_gen : 0};
         if (prompts.is_atlas(base, s.width, s.height, lin.data(), lin.size())) prompts.atlas_ids.insert(id);
         else prompts.atlas_ids.erase(id);
         // DCP_RENDER_TEXDUMP=hexaddr[,path.png]: write this texture's decoded alpha-over-grey image once (debug aid).
@@ -506,7 +521,7 @@ struct Backend::Impl {
         d.target = t.tex, d.tw = t.w, d.th = t.h;
         d.prim = prim;
         d.scissor = r.scissor_on && r.scissor[2] > r.scissor[0] && r.scissor[3] > r.scissor[1];
-        if (d.scissor) {
+        if (d.scissor) {  // game pixels -> target pixels (edges rounded, so neighbouring rects still meet)
             const float sx = float(t.w) / r.rt_w, sy = float(t.h) / r.rt_h;
             const int x0 = int(std::lround(r.scissor[0] * sx)), y0 = int(std::lround(r.scissor[1] * sy));
             const int x1 = int(std::lround(r.scissor[2] * sx)), y1 = int(std::lround(r.scissor[3] * sy));
@@ -690,6 +705,8 @@ bool Backend::init(std::unique_ptr<Device> dev) {
     }
     return true;
 }
+
+void Backend::request_dump() { m_->dump_flip = 0; }
 
 void Backend::draw(const Frame& f) {
     Impl& m = *m_;

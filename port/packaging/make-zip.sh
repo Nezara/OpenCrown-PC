@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds dist/OpenCrownPC-v<version>-win64.zip (Git Bash on Windows): the folder OpenCrownPC/ with the launcher,
-# dcp_run.exe, SDL3.dll, README.txt, THIRD-PARTY-NOTICES.txt and licenses/ (text files from port/packaging/, CRLF).
+# dcp_run.exe, CustomSprite.exe, SDL3.dll, README.txt, THIRD-PARTY-NOTICES.txt and licenses/ (text files from port/packaging/, CRLF).
 # Zipped with Windows' own %SystemRoot%\System32\tar.exe (forward-slash entry names; the launcher's updater
 # extracts with the same tar.exe and looks for "OpenCrownPC Launcher.exe" in the zip).
 # Usage: port/packaging/make-zip.sh [--build DIR] [--out DIR] [--version X.Y.Z]
@@ -30,7 +30,10 @@ case "$version" in
 esac
 tar_exe="${SYSTEMROOT:-${SystemRoot:-C:/Windows}}/System32/tar.exe"
 [ -x "$tar_exe" ] || { echo "Windows tar.exe not found ($tar_exe)" >&2; exit 1; }
-for f in "OpenCrownPC Launcher.exe" dcp_run.exe SDL3.dll; do
+if grep -q '^DCP_DEV_CAPTURE:BOOL=ON' "$build/CMakeCache.txt" 2>/dev/null; then
+    echo "$build has DCP_DEV_CAPTURE=ON (local F12 capture); use a release build without it" >&2; exit 1
+fi
+for f in "OpenCrownPC Launcher.exe" dcp_run.exe CustomSprite.exe SDL3.dll; do
     [ -f "$build/$f" ] || { echo "missing $build/$f (build first)" >&2; exit 1; }
 done
 
@@ -38,7 +41,7 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 dir="$stage/OpenCrownPC"
 mkdir -p "$dir/licenses"
-cp "$build/OpenCrownPC Launcher.exe" "$build/dcp_run.exe" "$build/SDL3.dll" "$dir/"
+cp "$build/OpenCrownPC Launcher.exe" "$build/dcp_run.exe" "$build/CustomSprite.exe" "$build/SDL3.dll" "$dir/"
 crlf() { sed 's/\r*$/\r/' "$1" > "$2"; }  # Notepad-friendly line ends
 crlf "$here/README.txt" "$dir/README.txt"
 crlf "$here/THIRD-PARTY-NOTICES.txt" "$dir/THIRD-PARTY-NOTICES.txt"

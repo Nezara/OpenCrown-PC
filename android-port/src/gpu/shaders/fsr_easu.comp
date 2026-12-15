@@ -1,0 +1,33 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// FSR 1 EASU upscale (AMD FidelityFX FSR 1, MIT, fsr/LICENSE.txt) as compute: the shown frame -> uOut, an image of
+// exactly the letterbox size. 64 threads per 16x16 tile, 4 pixels each (AMD's sample layout). Constants are
+// FsrEasuCon's (vulkan.cpp easu_con) plus the output size; pixels past it are skipped.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) uniform sampler2D uTex;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D uOut;
+layout(push_constant) uniform Con { uvec4 con0, con1, con2, con3; uvec4 size; };
+#define A_GPU 1
+#define A_GLSL 1
+#include "fsr/ffx_a.h"
+#define FSR_EASU_F 1
+AF4 FsrEasuRF(AF2 p) { return textureGather(uTex, p, 0); }
+AF4 FsrEasuGF(AF2 p) { return textureGather(uTex, p, 1); }
+AF4 FsrEasuBF(AF2 p) { return textureGather(uTex, p, 2); }
+#include "fsr/ffx_fsr1.h"
+void px(AU2 p) {
+  if (p.x >= size.x || p.y >= size.y) return;
+  AF3 c;
+  FsrEasuF(c, p, con0, con1, con2, con3);
+  imageStore(uOut, ASU2(p), AF4(c, 1.0));
+}
+void main() {
+  AU2 p = ARmp8x8(gl_LocalInvocationID.x) + AU2(gl_WorkGroupID.x << 4u, gl_WorkGroupID.y << 4u);
+  px(p);
+  p.x += 8u;
+  px(p);
+  p.y += 8u;
+  px(p);
+  p.x -= 8u;
+  px(p);
+}

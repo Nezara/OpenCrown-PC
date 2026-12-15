@@ -15,18 +15,36 @@
 namespace dcp::net {
 
 OnlineCheck run_online_check(const std::string& lobby_url, const std::string& name, bool try_upnp, uint16_t udp_port) {
+    const Dialect d = lobby_dialect();
+    return run_online_check(lobby_url, name, try_upnp, udp_port, d,
+                            d == Dialect::Saulob ? load_identity(identity_dir()) : Identity{});
+}
+
+OnlineCheck run_online_check(const std::string& lobby_url, const std::string& name, bool try_upnp, uint16_t udp_port,
+                             Dialect dialect, const Identity& id) {
     OnlineCheck r;
+    const bool saulob = dialect == Dialect::Saulob;
     auto t0 = std::chrono::steady_clock::now();
     {
         ws::Conn c;
         std::string err;
-        if (!c.open(lobby_url, 5000, &err)) {
+        if (saulob && !id.ok) {
+            r.lobby_msg = "no online identity: " + id.error;
+        } else if (!c.open(lobby_url, 5000, &err)) {
             r.lobby_msg = "cannot connect: " + err;
         } else {
             Json h;
-            h["op"] = "hello", h["rid"] = int64_t(1), h["proto"] = kLobbyProtocol, h["version"] = kGameNetVersion;
-            h["title"] = "CUSA10454", h["name"] = name.empty() ? std::string("Player") : name.substr(0, 16);
-            h["account_id"] = "0", h["udp_port"] = int(udp_port);
+            if (saulob) {
+                saulob::HelloParams p;
+                p.name = online_name(name), p.account = id.account_id, p.secret = id.secret;
+                p.host = saulob::url_host(lobby_url), p.presence = false, p.relay = false;
+                h = saulob::hello_body(p);
+                h["op"] = "hello", h["seq"] = int64_t(1);
+            } else {
+                h["op"] = "hello", h["rid"] = int64_t(1), h["proto"] = kLobbyProtocol, h["version"] = kGameNetVersion;
+                h["title"] = "CUSA10454", h["name"] = name.empty() ? std::string("Player") : name.substr(0, 16);
+                h["account_id"] = "0", h["udp_port"] = int(udp_port);
+            }
             if (!c.send_all(ws::encode_frame(ws::kText, h.dump(), true))) {
                 r.lobby_msg = "send failed";
             } else {
@@ -43,8 +61,17 @@ OnlineCheck run_online_check(const std::string& lobby_url, const std::string& na
                     std::string pl;
                     while (!done && rd.next(&op, &pl)) {
                         Json j;
-                        if (op != ws::kText || !Json::parse(pl, &j) || j.get("rid").as_int() != 1) continue;
+                        if (op != ws::kText || !Json::parse(pl, &j) || j.get(saulob ? "re" : "rid").as_int() != 1) continue;
                         done = true;
+                        if (saulob) {
+                            const Json& cap = j.get("capabilities");
+                            r.relay_supported = cap.get("relay_supported").as_bool() &&
+                                                cap.get("relay_max_payload").as_int() >= 1200;
+                            r.clean_online_required = cap.get("clean_online_required").as_bool();
+                            const std::string code = j.get("code").as_string();
+                            j = saulob::reply_to_ours("hello", j);
+                            j["err"] = int64_t(saulob::map_error(code, "hello"));
+                        }
                         int64_t e = j.get("err").as_int();
                         if (e) {
                             char t[64];

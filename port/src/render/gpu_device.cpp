@@ -3,6 +3,9 @@
 // vertices), runs one copy pass, then the render passes in draw order: a new pass whenever the target changes (load
 // LOAD; a target's first pass after creation clears it to 0). SDL_gpu's clip space has NDC y = +1 at row 0 on every
 // backend, so the VS does not negate y (the GL VS does) and targets stay top row first as in the GL path.
+// Present into the letterbox rect: a scale step (rect larger than the target: FSR 1 EASU with set_upscaler fsr, else
+// bilinear; smaller: box downscale, shaders/downscale.frag), then optionally RCAS sharpening (rcas.frag), for which the
+// scale step first renders into an intermediate texture of the rect's size.
 #include <SDL3/SDL.h>
 
 #include <algorithm>
@@ -37,6 +40,7 @@ struct VsBlock { float mat[16]; int32_t raw; int32_t pad[3]; };
 struct FsBlock { float tint[4], cst[4], cm[12], grad[64]; float factor; int32_t flags; int32_t pad[2]; };
 static_assert(sizeof(VsBlock) == 80 && sizeof(FsBlock) == 352, "std140 layout");
 static_assert(offsetof(FsBlock, factor) == 336 && offsetof(FsBlock, flags) == 340, "std140 layout");
+// std140 blocks of shaders/easu.frag / rcas.frag (ffx_fsr1.h FsrEasuCon / FsrRcasCon layouts: float bits in uints).
 struct EasuBlock { uint32_t con[16]; };
 struct RcasBlock { uint32_t con[4]; int32_t origin[4]; };
 struct DownBlock { float scale[4]; int32_t origin[4]; };  // shaders/downscale.frag
@@ -46,6 +50,7 @@ uint32_t fbits(float f) {
     std::memcpy(&u, &f, 4);
     return u;
 }
+// FsrEasuCon with the whole input texture as the viewport.
 EasuBlock easu_con(float in_w, float in_h, float out_w, float out_h) {
     EasuBlock b{};
     b.con[0] = fbits(in_w / out_w), b.con[1] = fbits(in_h / out_h);
@@ -159,6 +164,7 @@ public:
             const SDL_GPUTextureFormat sw = SDL_GetGPUSwapchainTextureFormat(dev_, win_);
             present_pipe_ = fullscreen_pipe(pvs_, pfs_, sw);
             if (!present_pipe_) return fail(err, std::string("present pipeline: ") + SDL_GetError());
+            // FSR 1 is optional: if its shaders or pipelines fail, presents stay bilinear.
             fvs_ = shader(spv ? kFsrVertSpv : kFsrVertDxil, spv ? sizeof kFsrVertSpv : sizeof kFsrVertDxil,
                           SDL_GPU_SHADERSTAGE_VERTEX, 0, 0);
             efs_ = shader(spv ? kEasuFragSpv : kEasuFragDxil, spv ? sizeof kEasuFragSpv : sizeof kEasuFragDxil,
@@ -320,6 +326,8 @@ public:
             float s = std::min(float(w) / tw, float(h) / th);
             dw = int(tw * s), dh = int(th * s), x = (int(w) - dw) / 2, y = (int(h) - dh) / 2;
         }
+        // Scale step: FSR 1 EASU (larger rect, --fsr), box downscale (smaller rect) or bilinear. Sharpen step (RCAS,
+        // sharpness >= 0) needs its input at the rect's size, so then a scale step renders into fsr_tex_ first.
         const bool same = dw == tw && dh == th, up = dw > tw || dh > th, down = !up && !same;
         const bool sharpen = pic && sharpness_ >= 0 && rcas_pipe_;
         const bool easu = pic && up && fsr_ && easu_pipe_;
@@ -357,7 +365,7 @@ public:
         if (pic) {
             SDL_GPUViewport vp{float(x), float(y), float(dw), float(dh), 0, 1};
             SDL_SetGPUViewport(pass, &vp);
-            if (sharpen && (mid || same)) {
+            if (sharpen && (mid || same)) {  // RCAS 1:1 from fsr_tex_ (or the target when it is already the rect's size)
                 const RcasBlock con{{fbits(std::exp2(-sharpness_)), 0, 0, 0}, {x, y, 0, 0}};
                 blit(pass, rcas_pipe_, mid ? fsr_tex_ : src, &con, sizeof con);
             } else if (mid) {  // EASU without sharpening: 1:1 copy
@@ -411,6 +419,7 @@ private:
         return SDL_CreateGPUShader(dev_, &si);
     }
 
+    // One triangle over the viewport (present.vert / fsr.vert) into a target of format f, no blending.
     SDL_GPUGraphicsPipeline* fullscreen_pipe(SDL_GPUShader* vs, SDL_GPUShader* fs, SDL_GPUTextureFormat f) {
         SDL_GPUColorTargetDescription ct{};
         ct.format = f;
@@ -425,6 +434,7 @@ private:
         return SDL_CreateGPUGraphicsPipeline(dev_, &pi);
     }
 
+    // The EASU output texture at the letterbox size (recreated when the window size changes).
     bool fsr_target(int w, int h) {
         if (fsr_tex_ && fsr_w_ == w && fsr_h_ == h) return true;
         if (fsr_tex_) SDL_ReleaseGPUTexture(dev_, fsr_tex_);
@@ -640,6 +650,7 @@ private:
     SDL_GPUShader *vs_ = nullptr, *fs_ = nullptr, *pvs_ = nullptr, *pfs_ = nullptr, *fvs_ = nullptr, *efs_ = nullptr,
                   *rfs_ = nullptr;
     SDL_GPUShader* dfs_ = nullptr;
+    // *_mid_: into fsr_tex_ (RGBA8) for a following sharpen pass; the others into the swapchain.
     SDL_GPUGraphicsPipeline *present_pipe_ = nullptr, *easu_pipe_ = nullptr, *rcas_pipe_ = nullptr, *down_pipe_ = nullptr,
                             *down_mid_pipe_ = nullptr, *present_mid_pipe_ = nullptr;
     bool fsr_ = false;

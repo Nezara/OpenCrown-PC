@@ -125,7 +125,8 @@ public:
 
     void update(SDL_Window* win) override {
         dcp::hle::PadState s[4];
-        // OS cursor hidden while playing; shown for text boxes.
+        // The OS cursor is hidden over the game window while playing (mouse buttons attack, the fairy is the game's
+        // own sprite); a text box (name entry, chat) shows it again.
         if (blocked_ == cursor_hidden_) cursor_hidden_ = !blocked_, cursor_hidden_ ? SDL_HideCursor() : SDL_ShowCursor();
         if (blocked_) {
             if (rel_) SDL_SetWindowRelativeMouseMode(win, false), rel_ = false;
@@ -210,6 +211,11 @@ private:
                     s->tx[k] = uint16_t(x * 1919.0f), s->ty[k] = uint16_t(y * 942.0f), s->tid[k] = uint8_t(f);
                 }
             }
+        } else if (SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_BACK) && s->touch_num == 0) {
+            // No touchpad (Xbox-style pads): Back = the town map click (finger on the left half, as town_map);
+            // the plain click's character menu is also on Start.
+            s->touch_num = 1;
+            s->tx[0] = 300, s->ty[0] = 471, s->tid[0] = 0;
         }
     }
 

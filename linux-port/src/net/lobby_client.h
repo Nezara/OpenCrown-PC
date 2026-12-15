@@ -8,11 +8,19 @@
 // off (a drop is Down at once, as before). A link counts as dropped when it closes, stays silent for 30 s, or leaves a
 // request unanswered for 10 s. Unanswered requests whose repeat is harmless (room data, search, ...) are sent again
 // after the reconnect instead of failing.
+//
+// Dialect (net/saulob_dialect.h): with $DCP_LOBBY_DIALECT=saulob the envelope is the shared server's - {op, seq}
+// requests, {re, code} replies (err = saulob::map_error(code), the string stays in body["code"]), a text "ping" every
+// 20 s (a text "pong" only counts as traffic), and binary frames both ways for the 'DR' relay. Op names and fields are
+// translated by the caller (matching2), not here.
 #pragma once
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 
 #include "net/json.h"
+#include "net/saulob_dialect.h"
 
 namespace dcp::net {
 
@@ -48,17 +56,32 @@ public:
     bool poll(LobbyMessage* out);
     bool connected() const;
     const std::string& url() const;
+    Dialect dialect() const;
+
+    // Saulob dialect only. Binary frames from the lobby go to `fn` (called on the lobby thread). send_binary queues
+    // one binary frame (at most kBinaryQueue waiting, more are dropped; nothing while the link is down or paused after
+    // a reconnect); false = dropped.
+    void set_binary_handler(std::function<void(const uint8_t*, size_t)> fn);
+    bool send_binary(const uint8_t* p, size_t n);
+    // Keeps non-urgent requests queued for `ms` (back-off after `limit` answers); they go out afterwards.
+    void hold_traffic(int ms);
+    // Closes the link for good (a refused first hello on the shared server: no retry loop). Pending requests fail.
+    void shut_down();
 
     static constexpr int32_t kErrLobbyDown = int32_t(0x80550c01);  // ours: "server unreachable" (game: generic -100)
     static constexpr int kReconnectMs = 25000;  // reconnect window after a drop (the lobby's seat grace is 30 s)
     static constexpr int kReconnectTries = 6;
+    static constexpr size_t kBinaryQueue = 512;
+
+    // A separate client (tests): URL and dialect given, not from the environment.
+    LobbyClient(const std::string& url, Dialect d);
+    ~LobbyClient();
 
     LobbyClient(const LobbyClient&) = delete;
     LobbyClient& operator=(const LobbyClient&) = delete;
 
 private:
     LobbyClient();
-    ~LobbyClient();
     struct Impl;
     Impl* d_;
 };

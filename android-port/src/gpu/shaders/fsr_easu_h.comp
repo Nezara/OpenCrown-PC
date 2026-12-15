@@ -1,0 +1,33 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// fsr_easu.comp at half precision (FsrEasuH, AMD FidelityFX FSR 1, MIT, fsr/LICENSE.txt): needs shaderFloat16 and
+// shaderInt16 (vulkan.cpp asks for them only with FSR on). Same bindings, push constants and tile layout.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) uniform sampler2D uTex;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D uOut;
+layout(push_constant) uniform Con { uvec4 con0, con1, con2, con3; uvec4 size; };
+#define A_GPU 1
+#define A_GLSL 1
+#define A_HALF 1
+#include "fsr/ffx_a.h"
+#define FSR_EASU_H 1
+AH4 FsrEasuRH(AF2 p) { return AH4(textureGather(uTex, p, 0)); }
+AH4 FsrEasuGH(AF2 p) { return AH4(textureGather(uTex, p, 1)); }
+AH4 FsrEasuBH(AF2 p) { return AH4(textureGather(uTex, p, 2)); }
+#include "fsr/ffx_fsr1.h"
+void px(AU2 p) {
+  if (p.x >= size.x || p.y >= size.y) return;
+  AH3 c;
+  FsrEasuH(c, p, con0, con1, con2, con3);
+  imageStore(uOut, ASU2(p), AF4(AF3(c), 1.0));
+}
+void main() {
+  AU2 p = ARmp8x8(gl_LocalInvocationID.x) + AU2(gl_WorkGroupID.x << 4u, gl_WorkGroupID.y << 4u);
+  px(p);
+  p.x += 8u;
+  px(p);
+  p.y += 8u;
+  px(p);
+  p.x -= 8u;
+  px(p);
+}

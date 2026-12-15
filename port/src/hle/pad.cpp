@@ -29,10 +29,20 @@ public:
     explicit ScriptSource(std::vector<InputEvent> ev) : ev_(std::move(ev)) {}
     PadState read(int pad, uint64_t frame) override {
         PadState s;
-        if (pad == 0) s.buttons = script_buttons_at(ev_, frame);
-        if (s.buttons != last_) {
-            std::fprintf(stderr, "INPUT frame %llu: buttons 0x%x\n", (unsigned long long)frame, s.buttons);
+        const InputEvent* e = pad == 0 ? script_event_at(ev_, frame) : nullptr;
+        if (e) s.buttons = e->buttons;
+        if (e && e->tx >= 0) {  // "@x,y": one finger (touch id 0)
+            s.touch_num = 1;
+            s.tx[0] = uint16_t(e->tx), s.ty[0] = uint16_t(e->ty);
+        }
+        if (s.buttons != last_ || e != last_ev_) {
+            if (s.touch_num)
+                std::fprintf(stderr, "INPUT frame %llu: buttons 0x%x finger %d,%d\n", (unsigned long long)frame, s.buttons,
+                             e->tx, e->ty);
+            else if (s.buttons != last_)
+                std::fprintf(stderr, "INPUT frame %llu: buttons 0x%x\n", (unsigned long long)frame, s.buttons);
             last_ = s.buttons;
+            last_ev_ = e;
         }
         if (s.buttons & kScriptStickLeft) s.lx = 0x00;
         if (s.buttons & kScriptStickRight) s.lx = 0xff;
@@ -45,6 +55,7 @@ public:
 private:
     std::vector<InputEvent> ev_;
     uint32_t last_ = 0;
+    const InputEvent* last_ev_ = nullptr;
 };
 
 std::mutex g_mu;

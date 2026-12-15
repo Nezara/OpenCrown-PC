@@ -24,6 +24,7 @@
 
 #include "common.h"
 #include "net/identity.h"
+#include "net/saulob_dialect.h"
 
 namespace dcp::hle {
 
@@ -40,14 +41,19 @@ const NpIdentity& np_identity() {
         net::Identity id = net::load_identity(net::identity_dir());
         if (id.ok) {
             r.account_id = id.account_id, r.secret = id.secret;
-            std::fprintf(stderr, "NP identity %s: account %llu\n", id.path.c_str(), (unsigned long long)r.account_id);
-            return r;
+        } else {
+            uint64_t h = 1469598103934665603ull;  // fallback, FNV-1a: stable per name (old builds' id; unverified)
+            for (char c : s) h = (h ^ uint8_t(c)) * 1099511628211ull;
+            r.account_id = h | 1;
         }
-        uint64_t h = 1469598103934665603ull;  // fallback, FNV-1a: stable per name (old builds' id; unverified)
-        for (char c : s) h = (h ^ uint8_t(c)) * 1099511628211ull;
-        r.account_id = h | 1;
-        std::fprintf(stderr, "NP identity: %s; account %llu from the name (no friends)\n", id.error.c_str(),
-                     (unsigned long long)r.account_id);
+        // Shared lobby: the account there is ours with bit 63 cleared, for the whole process,
+        // so the game's member table and the 'DN' handshake carry the id that server knows.
+        if (net::lobby_dialect() == net::Dialect::Saulob) r.account_id = net::saulob::effective_account(r.account_id);
+        if (id.ok)
+            std::fprintf(stderr, "NP identity %s: account %llu\n", id.path.c_str(), (unsigned long long)r.account_id);
+        else
+            std::fprintf(stderr, "NP identity: %s; account %llu from the name (no friends)\n", id.error.c_str(),
+                         (unsigned long long)r.account_id);
         return r;
     }();
     return id;

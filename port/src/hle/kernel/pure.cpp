@@ -153,11 +153,24 @@ bool parse_input_script(const std::string& text, std::vector<InputEvent>* out, i
         char* end = nullptr;
         unsigned long long f = std::strtoull(tok[0].c_str(), &end, 10);
         uint32_t b = 0;
-        if (*end || tok.size() != 2 || !parse_buttons(tok[1], &b)) {
+        int tx = -1, ty = -1;
+        bool ok = !*end && (tok.size() == 2 || tok.size() == 3) && parse_buttons(tok[1], &b);
+        if (ok && tok.size() == 3) {  // "@x,y" finger
+            char* e2 = nullptr;
+            const char* s = tok[2].c_str();
+            ok = s[0] == '@';
+            if (ok) tx = int(std::strtol(s + 1, &e2, 10)), ok = e2 && *e2 == ',' && e2 > s + 1;
+            if (ok) {
+                const char* s2 = e2 + 1;
+                ty = int(std::strtol(s2, &e2, 10)), ok = !*e2 && e2 > s2;
+            }
+            ok = ok && tx >= 0 && tx < 1920 && ty >= 0 && ty < 943;
+        }
+        if (!ok) {
             if (bad_line) *bad_line = line_no;
             return false;
         }
-        out->push_back({f, b});
+        out->push_back({f, b, tx, ty});
     }
     std::stable_sort(out->begin(), out->end(), [](const InputEvent& a, const InputEvent& b) { return a.frame < b.frame; });
     return true;
@@ -170,6 +183,15 @@ uint32_t script_buttons_at(const std::vector<InputEvent>& ev, uint64_t frame) {
         b = e.buttons;
     }
     return b;
+}
+
+const InputEvent* script_event_at(const std::vector<InputEvent>& ev, uint64_t frame) {
+    const InputEvent* r = nullptr;
+    for (const auto& e : ev) {
+        if (e.frame > frame) break;
+        r = &e;
+    }
+    return r;
 }
 
 int64_t dmem_alloc(uint64_t* cursor, uint64_t start, uint64_t end, uint64_t len, uint64_t align) {

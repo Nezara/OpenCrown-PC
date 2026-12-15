@@ -20,7 +20,8 @@
 
 export interface Env {
   LOBBY: DurableObjectNamespace;
-  REPORTS_TOKEN?: string; // `wrangler secret put REPORTS_TOKEN`: enables GET/DELETE /reports (bug reports, 4.4)
+  REPORTS_TOKEN?: string; // `wrangler secret put REPORTS_TOKEN`: the admin token; enables GET/DELETE /reports (bug
+  // reports, 4.4) and GET /stats (usage counts)
   SEAT_GRACE_MS?: string; // wrangler.jsonc "vars": seat grace in ms (1.1), default AWAY_GRACE_MS; "0" = PSN-like, a
   // closed socket leaves its room at once
 }
@@ -28,8 +29,8 @@ export interface Env {
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const path = new URL(req.url).pathname;
-    if (path === "/reports" || path.startsWith("/reports/")) {
-      // Reviewing bug reports: only with the deployment's token (unset = disabled).
+    if (path === "/reports" || path.startsWith("/reports/") || path === "/stats") {
+      // Bug reports and usage stats: only with the deployment's token (unset = disabled).
       const tok = env.REPORTS_TOKEN ?? "";
       const got = req.headers.get("Authorization") ?? "";
       if (!tok || got.length !== tok.length + 7 || !timingSafeEqual(got, `Bearer ${tok}`))
@@ -112,6 +113,14 @@ const FLAG_FULL = 0x20000000;
 const FLAG_CLOSED = 0x40000000;
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // join codes and friend codes (no I O 0 1)
 const DAY_MS = 24 * 3600 * 1000;
+// Usage stats (GET /stats): per UTC day, kept STATS_DAYS. Compared against the Cloudflare free plan's daily allowances
+// (Workers and Durable Objects: 100,000 requests each; incoming WebSocket messages bill as DO requests at 20:1) and
+// its 5 GB storage. Messages are counted in the attachment and added to the day when the socket closes, so no row is
+// written per message.
+const STATS_DAYS = 30;
+const FREE_REQUESTS_PER_DAY = 100000;
+const FREE_STORAGE_BYTES = 5e9;
+const utcDay = (ms = Date.now()) => new Date(ms).toISOString().slice(0, 10);
 const MAX_FRIENDS = 200; // per account
 const MAX_PENDING = 50; // per account, incoming and outgoing separately
 const FRIEND_REQUEST_TTL_MS = 14 * DAY_MS; // unanswered requests expire (deleted lazily on friend ops)
@@ -204,6 +213,7 @@ interface Conn {
   room: string; // "" = none
   member: number;
   rl?: [number, number, number]; // rate limit: message tokens, room-op tokens, last refill (unix ms)
+  n?: number; // messages received (stats; added to the day on close)
 }
 interface Member {
   cid: string;
@@ -328,6 +338,10 @@ export class Lobby implements DurableObject {
       "CREATE TABLE IF NOT EXISTS bug_reports (id INTEGER PRIMARY KEY AUTOINCREMENT, ms INTEGER NOT NULL, account TEXT NOT NULL, " +
         "name TEXT NOT NULL, ip_hash TEXT NOT NULL, version TEXT NOT NULL, text TEXT NOT NULL, log TEXT NOT NULL)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS bug_reports_ms ON bug_reports (ms)");
+    // Usage stats (GET /stats). daily_players: one row per account per day (unique players).
+    this.sql.exec("CREATE TABLE IF NOT EXISTS daily (day TEXT PRIMARY KEY, connections INTEGER NOT NULL DEFAULT 0, " +
+                  "messages INTEGER NOT NULL DEFAULT 0, peak INTEGER NOT NULL DEFAULT 0, stats_calls INTEGER NOT NULL DEFAULT 0)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS daily_players (day TEXT, account TEXT, PRIMARY KEY (day, account)) WITHOUT ROWID");
     for (const row of this.sql.exec("SELECT data FROM rooms ORDER BY id")) {
       const r = JSON.parse(row.data as string) as Room;
       this.rooms.set(r.id, r);
@@ -363,6 +377,11 @@ export class Lobby implements DurableObject {
       res.headers.set("X-Content-Type-Options", "nosniff");
       return res;
     }
+    if (path === "/stats") { // token checked by the Worker
+      const res = req.method === "GET" ? this.statsHttp() : new Response("method not allowed\n", { status: 405 });
+      res.headers.set("X-Content-Type-Options", "nosniff");
+      return res;
+    }
     const peer = req.headers.get("CF-Connecting-IP") ?? "127.0.0.1";
     const ipTag = `ip:${ipKey(peer)}`;
     let open = 0;
@@ -377,6 +396,8 @@ export class Lobby implements DurableObject {
       peer_ip: peer, rl: [MSG_BURST, ROOM_OP_BURST, Date.now()],
     };
     pair[1].serializeAttachment(c);
+    this.sql.exec("INSERT INTO daily (day, connections) VALUES (?, 1) ON CONFLICT (day) DO UPDATE SET connections = connections + 1",
+                  utcDay());
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
 
@@ -639,6 +660,7 @@ export class Lobby implements DurableObject {
       const c = ws.deserializeAttachment() as Conn | null;
       if (!c || !c.cid) return; // connection already dropped
       const over = this.rateLimited(c, j ? str(j.op) : "");
+      c.n = (c.n ?? 0) + 1;
       this.save(ws, c);
       if (!j) return;
       if (over) return this.send(ws, { rid: j.rid ?? null, err: ERR_LIMIT });
@@ -682,7 +704,11 @@ export class Lobby implements DurableObject {
     const wasPresent = c.hello && c.verified && c.presence !== false;
     this.chatRl.delete(c.cid);
     c.cid = ""; // marks the attachment as gone: no presence, no events
+    const n = c.n ?? 0;
+    c.n = 0;
     this.save(ws, c);
+    if (n) this.sql.exec("INSERT INTO daily (day, messages) VALUES (?, ?) ON CONFLICT (day) DO UPDATE SET messages = messages + ?",
+                         utcDay(), n, n);
     if (wasPresent && !this.present(c.account)) this.presenceEvent(c.account, false);
   }
 
@@ -888,6 +914,7 @@ export class Lobby implements DurableObject {
     c.udp_port = int(j.udp_port) & 0xffff;
     c.udp_ip = trustedUdpIp(str(j.udp_ip), c.peer_ip);
     this.save(ws, c);
+    this.notePlayer(account);
     const body: Json = { server_id: 1, account_id: c.account, your_ip: c.peer_ip, worlds: this.worldsJson(), verified };
     if (verified) body.friend_code = friendCodeDisplay(code);
     reply(body);
@@ -1134,6 +1161,61 @@ export class Lobby implements DurableObject {
     reply({ id, left: left - 1 });
   }
   // GET /reports: list (newest first, no logs); GET /reports/<id>: one report as text; DELETE /reports/<id>.
+  // ---- usage stats (GET /stats) ----
+  // A hello'd account counts once per day; the day's peak is the most accounts online at once.
+  private notePlayer(account: string) {
+    const day = utcDay();
+    this.sql.exec("INSERT OR IGNORE INTO daily_players (day, account) VALUES (?, ?)", day, account);
+    const online = new Set(this.liveConns().map((o) => o.c.account)).size;
+    this.sql.exec("INSERT INTO daily (day, peak) VALUES (?, ?) ON CONFLICT (day) DO UPDATE SET peak = max(peak, ?)",
+                  day, online, online);
+  }
+  private statsHttp(): Response {
+    const now = Date.now(), today = utcDay(now);
+    this.sql.exec("INSERT INTO daily (day, stats_calls) VALUES (?, 1) ON CONFLICT (day) DO UPDATE SET stats_calls = stats_calls + 1",
+                  today);
+    const oldest = utcDay(now - (STATS_DAYS - 1) * DAY_MS);
+    this.sql.exec("DELETE FROM daily WHERE day < ?", oldest);
+    this.sql.exec("DELETE FROM daily_players WHERE day < ?", oldest);
+    const live = this.liveConns();
+    let sockets = 0, pendingMsgs = 0;
+    for (const ws of this.ctx.getWebSockets()) {
+      if (ws.readyState > 1) continue;
+      const c = ws.deserializeAttachment() as Conn | null;
+      if (!c || !c.cid) continue;
+      ++sockets;
+      pendingMsgs += c.n ?? 0;
+    }
+    const players = new Set(live.filter((o) => o.c.presence !== false).map((o) => o.c.account));
+    const anyone = new Set(live.map((o) => o.c.account));
+    let inRooms = 0;
+    for (const r of this.rooms.values()) inRooms += mids(r).length;
+    const days = [...this.sql.exec(
+      "SELECT d.day AS day, d.connections AS connections, d.messages AS messages, d.peak AS peak, d.stats_calls AS stats_calls, " +
+      "(SELECT COUNT(*) FROM daily_players p WHERE p.day = d.day) AS players FROM daily d ORDER BY d.day DESC")].map((r) => {
+      const messages = Number(r.messages) + (r.day === today ? pendingMsgs : 0);
+      const connections = Number(r.connections), calls = Number(r.stats_calls);
+      return {
+        day: String(r.day), players: Number(r.players), connections, messages, peak: Number(r.peak), stats_calls: calls,
+        // Each upgrade / stats call = 1 Worker + 1 DO request; incoming messages bill 20:1 as DO requests.
+        worker_requests: connections + calls, do_requests: connections + calls + Math.ceil(messages / 20),
+      };
+    });
+    const t = days.find((d) => d.day === today);
+    const count = (q: string) => Number([...this.sql.exec(q)][0].n);
+    return Response.json({
+      time: new Date(now).toISOString(),
+      now: { players_online: players.size, connections: sockets, accounts_connected: anyone.size, rooms: this.rooms.size,
+             players_in_rooms: inRooms },
+      today: t,
+      days,
+      totals: { accounts: count("SELECT COUNT(*) AS n FROM accounts"), reports: count("SELECT COUNT(*) AS n FROM bug_reports"),
+                storage_bytes: this.sql.databaseSize },
+      limits: { requests_per_day: FREE_REQUESTS_PER_DAY, storage_bytes: FREE_STORAGE_BYTES, max_reports: MAX_REPORTS,
+                sockets_per_ip: MAX_SOCKETS_PER_IP },
+    }, { headers: { "Cache-Control": "no-store" } });
+  }
+
   private reportsHttp(req: Request, path: string): Response {
     if (path === "/reports" && req.method === "GET") {
       const rows = [...this.sql.exec(

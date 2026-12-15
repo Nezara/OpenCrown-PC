@@ -41,6 +41,13 @@ Steam Deck Game Mode (no keyboard or mouse needed):
 - Key bindings on Settings > Controls need a keyboard or mouse (B cancels); the game's controller
   buttons do not need setting up.
 
+Custom Sprite (paint your own character art; needs mouse and keyboard, so on a Steam Deck use Desktop Mode):
+Game page > "Custom Sprite..." starts the editor (or run: OpenCrown-*.AppImage --custom-sprite). It reads the
+character sheets from your dump, lets you export a pose / body part / the whole sheet as PSD or PNG for any paint
+program, loads your edits back as layers, and "Install custom sprite" saves the result to
+~/.local/share/OpenCrown/CustomSprite/<Class>/ (sheet.png + sheet.txt; your working files in work/). In the game,
+choose Edit / Create > Color > Custom Sprite. Only you see it; other players see the default look.
+
 Updates: the launcher checks GitHub for a newer release when it starts (can be switched off). The Update
 entry at the bottom left of the sidebar says "Update available" when there is one; its page shows what the
 new version fixes, and "Download and install" downloads the new AppImage, checks its SHA-256, replaces this

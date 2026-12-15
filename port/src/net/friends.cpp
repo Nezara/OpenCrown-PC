@@ -22,6 +22,8 @@ std::string friends_error_text(int32_t err) {
     case 0x80550c08: return "this connection has no verified identity";
     case 0x80550c09: return "not found (no player with that code, or the request is gone)";
     case 0x80550c0a: return "list full (200 friends / 50 pending requests)";
+    case 0x80550c0b: return "this server needs a save check OpenCrown cannot give yet";
+    case 0x80550c0c: return "the server refused the request";
     }
     char t[48];
     std::snprintf(t, sizeof t, "lobby error 0x%08x", uint32_t(err));
@@ -30,7 +32,13 @@ std::string friends_error_text(int32_t err) {
 
 FriendsState run_friends_session(const std::string& lobby_url, const std::string& name, const Identity& id,
                                  const FriendsAction& action) {
+    return run_friends_session(lobby_url, name, id, action, lobby_dialect());
+}
+
+FriendsState run_friends_session(const std::string& lobby_url, const std::string& name, const Identity& id,
+                                 const FriendsAction& action, Dialect dialect) {
     FriendsState st;
+    const bool saulob = dialect == Dialect::Saulob;
     if (!id.ok) {
         st.error = "no online identity: " + id.error;
         return st;
@@ -47,14 +55,30 @@ FriendsState run_friends_session(const std::string& lobby_url, const std::string
     }
     // Everything goes out at once; the lobby answers in order on one connection, so the action is applied before
     // the lists are read. rid 1 hello, 2 action (optional), 3 requests, 4 list.
+    // Shared lobby: the same session in its dialect (seq / re + code; op names and fields via saulob_dialect).
+    std::map<int, std::string> ops;  // rid -> our op (replies are translated back by it)
     auto send = [&](const std::string& op, int rid, Json b) {
-        b["op"] = op, b["rid"] = int64_t(rid);
+        ops[rid] = op;
+        if (saulob) {
+            saulob::Outbound o = saulob::to_theirs(op, b);
+            b = o.body;
+            b["op"] = o.op, b["seq"] = int64_t(rid);
+        } else {
+            b["op"] = op, b["rid"] = int64_t(rid);
+        }
         return c.send_all(ws::encode_frame(ws::kText, b.dump(), true));
     };
     Json h;
-    h["proto"] = kLobbyProtocol, h["version"] = kGameNetVersion, h["title"] = "CUSA10454";
-    h["name"] = online_name(name);
-    h["account_id"] = u64_str(id.account_id), h["secret"] = id.secret, h["presence"] = false, h["udp_port"] = 0;
+    if (saulob) {
+        saulob::HelloParams p;
+        p.name = online_name(name), p.account = id.account_id, p.secret = id.secret, p.host = saulob::url_host(lobby_url);
+        p.presence = false, p.relay = false;
+        h = saulob::hello_body(p);
+    } else {
+        h["proto"] = kLobbyProtocol, h["version"] = kGameNetVersion, h["title"] = "CUSA10454";
+        h["name"] = online_name(name);
+        h["account_id"] = u64_str(id.account_id), h["secret"] = id.secret, h["presence"] = false, h["udp_port"] = 0;
+    }
     bool sent = send("hello", 1, h);
     if (action.kind != FriendsAction::None) {
         static const char* const kOps[] = {"", "friend_request", "friend_accept", "friend_decline", "friend_remove"};
@@ -82,7 +106,16 @@ FriendsState run_friends_session(const std::string& lobby_url, const std::string
         std::string pl;
         while (rd.next(&op, &pl)) {
             Json j;
-            if (op == ws::kText && Json::parse(pl, &j) && j.has("rid")) got[int(j.get("rid").as_int())] = j;
+            if (op != ws::kText || !Json::parse(pl, &j)) continue;
+            if (saulob && j.get("re").is_number()) {  // -> our reply shape, err from the code string
+                int rid = int(j.get("re").as_int());
+                const std::string code = j.get("code").as_string();
+                Json o = saulob::reply_to_ours(ops.count(rid) ? ops[rid] : std::string(), j);
+                o["err"] = int64_t(saulob::map_error(code, ops.count(rid) ? ops[rid] : std::string()));
+                got[rid] = o;
+            } else if (!saulob && j.has("rid")) {
+                got[int(j.get("rid").as_int())] = j;
+            }
         }
         if (got.count(1) && got[1].get("err").as_int()) break;  // hello refused: the rest fail with "no hello"
     }

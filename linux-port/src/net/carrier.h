@@ -45,7 +45,9 @@ public:
     // Queue one message (reliable, ordered, boundaries preserved). Allowed while Connecting (sent once connected).
     // False if the connection is closed or unknown.
     virtual bool send(ConnId, const uint8_t* data, size_t len) = 0;
-    // Unreliable small datagram beside the message stream. False if not connected / too big / unsupported.
+    // Side datagram (ours, beside the game's stream): unreliable, unordered, one datagram, small (<= kSideMax). For
+    // state that is resent until it changes (e.g. the shared fight lock). Peers that do not know it drop it. False if
+    // not connected / too big / unsupported.
     static constexpr size_t kSideMax = 512;
     virtual bool send_side(ConnId, const uint8_t* data, size_t len) { return (void)data, (void)len, false; }
     // Bytes accepted by send() and not yet acknowledged by the peer.

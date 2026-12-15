@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "../common/input_defaults.h"
+#include "../common/steam_pads.h"
 #include "hle/input.h"
 #include "render/capture.h"
 #include "touch_math.h"
@@ -205,7 +206,8 @@ public:
 
     void update(SDL_Window* win) override {
         dcp::hle::PadState s[4];
-        // OS cursor hidden while playing; shown for text boxes.
+        // The OS cursor is hidden over the game window while playing (mouse buttons attack, the fairy is the game's
+        // own sprite); a text box (name entry, chat) shows it again.
         if (blocked_ == cursor_hidden_) cursor_hidden_ = !blocked_, cursor_hidden_ ? SDL_HideCursor() : SDL_ShowCursor();
         if (blocked_) {
             if (rel_) SDL_SetWindowRelativeMouseMode(win, false), rel_ = false;
@@ -322,6 +324,9 @@ private:
             s->buttons |= kTouchpad;
             if (r.touchpad_btn_is_map) town_map(s);
         }
+        // No touchpad (Xbox-style pads): Back = the town map click; the plain click's character menu is also on Start.
+        if (SDL_GetNumGamepadTouchpads(g) == 0 && s->touch_num == 0 && SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_BACK))
+            town_map(s);
     }
 
     // Town map: on PS4 a touchpad click with a finger on the left half of the pad (debugger, Lucain/town repro);
@@ -528,6 +533,7 @@ SdlInputPump* install_sdl_input(const std::string& dir, bool wrap_script) {
     SDL_CreateDirectory(dir.c_str());
     std::string ini_path = dir + "/input.ini";
     if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) std::fprintf(stderr, "input: gamepads unavailable: %s\n", SDL_GetError());
+    else steam_pads_fallback("input");  // Steam hid the real controllers and gave us no virtual one
     // Launcher "Controller setup": replaces SDL's mapping for those controllers.
     const std::string mappings_path = dir + "/gamepad_mappings.txt";
     if (std::ifstream(mappings_path)) {

@@ -102,6 +102,7 @@ void MbsPlayer::emit(const Affine& world, const std::array<uint8_t, 4>& tint, st
             const auto& col = m.colors[p.color];
             DrawPart d;
             d.texture = p.untextured() ? -1 : p.texture;
+            d.id = p.id;
             d.blend = p.blend;
             for (int k = 0; k < 6; ++k) {
                 float x = pos.v[k][0], y = pos.v[k][1];

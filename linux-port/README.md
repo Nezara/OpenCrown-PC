@@ -1,7 +1,7 @@
 # OpenCrown for Linux / Steam Deck
 
 The Linux build of OpenCrown. It is a separate source tree from the Windows build in `port/`: the same design (the
-user's own eboot runs under our loader and PS4 system-library shims, rendered with OpenGL through SDL3), rewritten
+user's own eboot runs under our loader and PS4 system-library shims, rendered through SDL3 with SDL GPU (Vulkan) or OpenGL), rewritten
 for Linux where Windows APIs were used. No game files are included; players supply their own dump.
 
 Players: download the AppImage from the GitHub releases and see `packaging/README.txt` for setup, including the
@@ -19,13 +19,13 @@ sudo apt install build-essential g++-12 cmake ninja-build pkg-config libx11-dev 
 ```
 
 SDL3, FreeType, Mbed TLS, miniupnpc and Dear ImGui are downloaded by CMake on the first configure. `./build.sh`
-builds the launcher (`opencrown-launcher`), the game runner (`dcp_run`), the developer tools (`dcp_cpk`, `dcp_tex`,
+builds the launcher (`opencrown-launcher`), the game runner (`dcp_run`), the Custom Sprite editor (`custom-sprite`), the developer tools (`dcp_cpk`, `dcp_tex`,
 `dcp_audio`, `dcp_sprite`, `dcp_viewer`, `dcp_lobby`) and runs the tests (none need game files).
 `DCP_RENDER=OFF ./build.sh` builds a headless `dcp_run` without SDL3.
 
 ## Packaging
 `sh packaging/make-appimage.sh` (on Ubuntu 22.04) builds `dist/OpenCrown-<version>-x86_64.AppImage` (plus its `.zsync` for AppImageUpdate and a copy named `OpenCrown-Linux-<version>-x86_64.AppImage` for launchers up to 1.0.6): the
-launcher and `dcp_run` with libstdc++ linked in, so players only need glibc 2.35 or newer (SteamOS 3.5+, Ubuntu
+launcher, `dcp_run` and the Custom Sprite editor with libstdc++ linked in, so players only need glibc 2.35 or newer (SteamOS 3.5+, Ubuntu
 22.04+, Debian 12+, Fedora, Arch). SDL loads X11 / Wayland / audio / GL / controller support from the system at run
 time. The AppImage carries the third-party notices and license texts (`packaging/THIRD-PARTY-NOTICES.txt`).
 appimagetool 1.9.1 is downloaded once (pinned by SHA-256).

@@ -160,6 +160,83 @@ static void test_carrier_blackout() {
         CHECK(sb.msgs[kWarm + i] == pattern(1500, 10000 + i));
 }
 
+// A path whose round trip (600 ms) is longer than the starting RTO (bug report 57: every fragment was resent before
+// its ACK, so no RTT sample was ever taken and the link flooded itself). A relay delays every datagram 300 ms each
+// way; a streams paced messages the way the game does. The RTO must learn the long RTT: few resends, all delivered.
+static void test_carrier_long_rtt() {
+    constexpr int kDelayMs = 300;
+    SOCKET ra = socket(AF_INET, SOCK_DGRAM, 0), rb = socket(AF_INET, SOCK_DGRAM, 0);  // a talks to ra, b to rb
+    sockaddr_in any{};
+    any.sin_family = AF_INET, any.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind(ra, reinterpret_cast<sockaddr*>(&any), sizeof any);
+    bind(rb, reinterpret_cast<sockaddr*>(&any), sizeof any);
+    auto port_of = [](SOCKET s) {
+        sockaddr_in a{};
+        int al = sizeof a;
+        getsockname(s, reinterpret_cast<sockaddr*>(&a), &al);
+        return ntohs(a.sin_port);
+    };
+    Sink sa, sb;
+    UdpCarrierOptions o;
+    auto a = make_udp_carrier(o, &sa), b = make_udp_carrier(o, &sb);
+    CHECK(a && b);
+    if (!a || !b) return;
+    struct Held { Clock::time_point due; bool to_b; std::vector<char> d; };
+    std::atomic<bool> stop{false};
+    std::atomic<int> data_ab{0};  // DATA-sized datagrams a -> b
+    std::thread relay([&] {
+        std::vector<Held> q;
+        sockaddr_in to_a = any, to_b = any;
+        to_a.sin_port = htons(a->local_port()), to_b.sin_port = htons(b->local_port());
+        char buf[2048];
+        while (!stop) {
+            fd_set rs;
+            FD_ZERO(&rs);
+            FD_SET(ra, &rs);
+            FD_SET(rb, &rs);
+            timeval tv{0, 1000};
+            if (select(0, &rs, nullptr, nullptr, &tv) > 0)
+                for (SOCKET s : {ra, rb})
+                    if (FD_ISSET(s, &rs)) {
+                        int n = recv(s, buf, sizeof buf, 0);
+                        if (n <= 0) continue;
+                        if (s == ra && n > 100) ++data_ab;
+                        q.push_back({Clock::now() + std::chrono::milliseconds(kDelayMs), s == ra, {buf, buf + n}});
+                    }
+            auto now = Clock::now();
+            for (size_t i = 0; i < q.size();)
+                if (q[i].due <= now) {  // from a (at ra) leaves via rb to b; from b (at rb) via ra to a
+                    Held& h = q[i];
+                    sendto(h.to_b ? rb : ra, h.d.data(), int(h.d.size()), 0,
+                           reinterpret_cast<const sockaddr*>(h.to_b ? &to_b : &to_a), sizeof to_a);
+                    q.erase(q.begin() + i);
+                } else ++i;
+        }
+    });
+    ConnId ca = a->connect(loopback(port_of(ra), 4649), 20), cb = b->connect(loopback(port_of(rb), 4649), 20);
+    CHECK(wait_until(3000, [&] { return a->state(ca) == LinkState::Connected && b->state(cb) == LinkState::Connected; }));
+    constexpr int kN = 150, kHalf = kN / 2;
+    int half = 0;
+    for (int i = 0; i < kN; ++i) {
+        if (i == kHalf) half = data_ab;  // by now the RTO has learned the path (first half: startup resends)
+        auto m = pattern(1000, 30000 + i);
+        CHECK(a->send(ca, m.data(), m.size()));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(wait_until(5000, [&] { return sb.count() == kN; }));
+    CHECK(wait_until(3000, [&] { return a->queued_bytes(ca) == 0; }));
+    int sent = data_ab, late = sent - half;
+    std::printf("long rtt: %d data datagrams for %d fragments (%d for the last %d)\n", sent, kN, late, kN - kHalf);
+    CHECK(sent < kN * 2);                    // before the fix: 2 per fragment, all the way through
+    CHECK(late < (kN - kHalf) * 11 / 10);   // learned: almost no resends
+    CHECK(sa.closed == 0 && sb.closed == 0);
+    for (int i = 0; i < kN && i < int(sb.msgs.size()); ++i) CHECK(sb.msgs[i] == pattern(1000, 30000 + i));
+    stop = true;
+    relay.join();
+    a.reset(), b.reset();
+    closesocket(ra), closesocket(rb);
+}
+
 static int32_t g_ca, g_cb;
 static std::vector<std::vector<uint8_t>> g_rxa, g_rxb;
 static std::vector<std::vector<uint8_t>>* rx_for(int32_t ctx) { return ctx == g_ca ? &g_rxa : &g_rxb; }
@@ -475,6 +552,7 @@ int main(int argc, char** argv) {
     test_lan_candidate();
     test_carrier_lossy();
     test_carrier_blackout();
+    test_carrier_long_rtt();
     test_rudp();
     test_peer_table();
     double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();

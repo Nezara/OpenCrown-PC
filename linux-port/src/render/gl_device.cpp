@@ -18,7 +18,7 @@ const char* kVs = R"(#version 330 core
 layout(location=0) in vec4 aPos; layout(location=1) in vec4 aCol; layout(location=2) in vec2 aUv; layout(location=3) in vec2 aMuv;
 uniform mat4 uMat; uniform int uRaw; out vec2 vUv; out vec2 vMuv; out vec4 vCol;
 void main(){ vec4 p = uRaw == 1 ? aPos : uMat * aPos; p.y = -p.y; gl_Position = p; vUv = aUv; vMuv = aMuv; vCol = aCol; })";
-// Re-authored from the game's own PS binaries (GCN disassembly, Work/tools/gcn.py; see README "Pixel shaders").
+// Re-authored from the game's own PS binaries (GCN disassembly; see README "Pixel shaders").
 // uFlags: 1 texture slot 0 (rgba multiply), 16 texture rgb only (alpha = vertex alpha: PS50/53/55), 32 mask texture
 // (second texture at vMuv, rgba multiply), 4 constant colour only (PS51), 64 texture rgb with alpha 1 (PS58),
 // sprite ops in the game's order: 256 factor (desaturate), 128 colour matrix, 512 gradient (2 tone-curve stages), 2 tint.

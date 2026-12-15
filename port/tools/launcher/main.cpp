@@ -2,8 +2,10 @@
 // user's dump folder, edits input.ini (bindings shared with dcp_run via tools/common/input_defaults.h), sets display
 // options and starts dcp_run.exe (next to this exe) without a console, logging to <user dir>/logs/last_run.log.
 // Settings: <user dir>/launcher.ini (key = value). --selftest: draw a few frames and exit (0 = ok; writes nothing but
-// --play: start the game with the saved settings, no launcher window.
-// Online page (net.md 11.3): lobby URL, player name, UPnP, "Test connection" (net/online_check.h); settings reach
+// a temporary input.ini check). --tab <name>: open that page first (Display / Controls are tabs of the Settings page).
+// --play: start the game with the saved settings and no launcher window, wait for it (Steam shortcuts); opens the
+// launcher instead when something needs the player (dump, first-start save folder, unreadable saves, a failed run).
+// Online page (net.md 11.3): Server choice (common/lobby_server.h: shared / OpenCrown / custom URL + protocol), player name, UPnP, "Test connection" (net/online_check.h); settings reach
 // dcp_run as environment. Friends there (lobby_protocol.md 4.2, net/friends.h): own friend code, add by code, requests,
 // list. Save Folder page: DCP_SAVE_ROOT. The story / tutorial skip questions are always on (DCP_STORY_SKIP /
 // DCP_TUTORIAL_SKIP=0 in the environment turn them off, hle/skip_offers.h).
@@ -41,6 +43,7 @@
 #include "../common/dump_check.h"
 #include "../common/game_version.h"
 #include "../common/input_defaults.h"
+#include "../common/lobby_server.h"
 #include "../common/save_check.h"
 #include "pad_setup.h"
 #include "imgui.h"
@@ -107,26 +110,36 @@ struct Settings {
     std::string renderer = "auto";  // dcp_run --renderer: auto (SDL GPU, OpenGL if that fails) | gpu | gl
     bool vsync = false;  // dcp_run --vsync
     bool fsr = false;    // dcp_run --fsr (FSR 1 upscale, SDL GPU)
-    int sharpening = 0;
-    std::string render_res = "native";
+    int sharpening = 0;  // percent, 0 = off; dcp_run --sharpen (RCAS stops = 2 * (1 - percent / 100))
+    std::string render_res = "native";  // dcp_run --scale: native | 720p | 1440p | 2160p | window (ignored with uhd)
     int width = 1280, height = 720;
     std::string language = "en";  // game language, passed as DCP_LANGUAGE (hle/services.cpp system_language)
-    // Online (passed as DCP_LOBBY / DCP_NP_NAME / DCP_UPNP; the game's own online menu uses them)
-    static constexpr const char* kDefaultLobby = "wss://opencrown-lobby.networkhandler.workers.dev/";
-    std::string lobby = kDefaultLobby;
+    // Online (passed as DCP_LOBBY / DCP_LOBBY_DIALECT / DCP_NP_NAME / DCP_UPNP; the game's own online menu uses them)
+    static constexpr const char* kDefaultLobby = dcp::lobby_server::kOpenCrownUrl;
+    dcp::lobby_server::Server server = dcp::lobby_server::Server::Shared;  // launcher.ini `server`
+    std::string lobby = kDefaultLobby;          // Custom only: its URL
+    std::string lobby_dialect = "opencrown";    // Custom only: "opencrown" | "saulob"
+    bool server_note_seen = false;              // the one-time "friends are per server" note was shown
+    dcp::lobby_server::Effective effective_lobby() const {
+        return dcp::lobby_server::effective(server, lobby, lobby_dialect);
+    }
+    bool shared_protocol() const { return effective_lobby().dialect == "saulob"; }  // no separate cameras
     std::string name;   // online name shown to others: 3..16 of [A-Za-z0-9_-] (net/identity.h online_name)
     bool upnp = true;
     bool net_trace = false;  // DCP_NET_TRACE=1: online session trace in last_run.log (hle/net_trace.h), diagnostics
     bool check_updates = true;  // ask GitHub for a newer launcher at start
     bool chat = true;  // room text chat (net/chat.h); off = DCP_CHAT=0, nothing sent or shown
-    bool own_camera = true;  // separate cameras online
-    bool rumble = true;  // controller vibration (DCP_RUMBLE=0 off)
+    bool own_camera = true;  // separate cameras in online adventures we host (DCP_OWN_CAMERA=0 off, hle/own_camera.h)
+    bool ally_cooking = true;  // NPC allies cook in the camp (DCP_BOT_COOK=0 off, hle/camp_bots.h)
+    int ally_cook_speed = 100;  // their pace, percent 25..200 (DCP_BOT_COOK_SPEED, hle/camp_bots.h); 100 = the tuned pace
+    bool rumble = true;  // controller vibration; off = DCP_RUMBLE=0 (dcp_run sdl_input.cpp drops the game's requests)
     bool confirm_circle = false;  // Japanese layout, Circle confirms / Cross cancels (DCP_CONFIRM=circle, hle/confirm_button.h)
 };
 
 void load_settings(const std::string& path, Settings& s) {
     std::ifstream f(path);
-    std::string line;
+    std::string line, old_lobby;
+    bool have_server = false;
     while (std::getline(f, line)) {
         line = trim(line);
         size_t eq = line.find('=');
@@ -145,15 +158,24 @@ void load_settings(const std::string& path, Settings& s) {
         else if (k == "width") s.width = std::clamp(std::atoi(v.c_str()), 320, 16384);
         else if (k == "height") s.height = std::clamp(std::atoi(v.c_str()), 180, 16384);
         else if (k == "language") s.language = v;
-        else if (k == "lobby") s.lobby = v.empty() ? Settings::kDefaultLobby : v;
+        else if (k == "lobby") old_lobby = v, s.lobby = v.empty() ? Settings::kDefaultLobby : v;
+        else if (k == "server") have_server = dcp::lobby_server::parse_server(v, s.server);
+        else if (k == "lobby_dialect") s.lobby_dialect = dcp::lobby_server::parse_dialect(v);
+        else if (k == "server_note_seen") s.server_note_seen = v == "1" || v == "true";
         else if (k == "name") s.name = v.substr(0, 16);
         else if (k == "upnp") s.upnp = v == "1" || v == "true";
         else if (k == "net_trace") s.net_trace = v == "1" || v == "true";
         else if (k == "check_updates") s.check_updates = v == "1" || v == "true";
         else if (k == "chat") s.chat = v == "1" || v == "true";
         else if (k == "own_camera") s.own_camera = v == "1" || v == "true";
+        else if (k == "ally_cooking") s.ally_cooking = v == "1" || v == "true";
+        else if (k == "ally_cook_speed") s.ally_cook_speed = std::clamp(std::atoi(v.c_str()) / 5 * 5, 25, 200);
         else if (k == "confirm") s.confirm_circle = v == "circle";
         else if (k == "rumble") s.rumble = v == "1" || v == "true";
+    }
+    if (!have_server) {  // written before the Server choice (also a first start): lobby_server.h migrate()
+        dcp::lobby_server::Migrated m = dcp::lobby_server::migrate(old_lobby);
+        s.server = m.server, s.lobby_dialect = m.dialect;
     }
 }
 
@@ -164,11 +186,16 @@ void save_settings(const std::string& path, const Settings& s) {
       << "\nsaves_chosen = " << (s.saves_chosen ? "true" : "false") << "\nuhd = " << (s.uhd ? "true" : "false")
       << "\nrenderer = " << s.renderer << "\nvsync = " << (s.vsync ? "true" : "false")
       << "\nfsr = " << (s.fsr ? "true" : "false") << "\nsharpening = " << s.sharpening << "\nrender_res = " << s.render_res << "\nfullscreen = " << (s.fullscreen ? "true" : "false") << "\nwidth = " << s.width
-      << "\nheight = " << s.height << "\nlanguage = " << s.language << "\nlobby = " << s.lobby << "\nname = " << s.name
+      << "\nheight = " << s.height << "\nlanguage = " << s.language
+      << "\nserver = " << dcp::lobby_server::server_name(s.server) << "\nlobby = " << s.lobby
+      << "\nlobby_dialect = " << s.lobby_dialect
+      << "\nserver_note_seen = " << (s.server_note_seen ? "1" : "0") << "\nname = " << s.name
       << "\nupnp = " << (s.upnp ? "true" : "false") << "\nnet_trace = " << (s.net_trace ? "true" : "false")
       << "\ncheck_updates = " << (s.check_updates ? "true" : "false")
       << "\nchat = " << (s.chat ? "true" : "false")
       << "\nown_camera = " << (s.own_camera ? "true" : "false")
+      << "\nally_cooking = " << (s.ally_cooking ? "true" : "false")
+      << "\nally_cook_speed = " << s.ally_cook_speed
       << "\nconfirm = " << (s.confirm_circle ? "circle" : "cross")
       << "\nrumble = " << (s.rumble ? "true" : "false")
       << "\n";
@@ -462,13 +489,13 @@ bool start_game(Game& g, const Settings& s, const std::string& log_path) {
     if (s.uhd) cmd += " --4k";
     cmd += " --renderer " + s.renderer;
     if (s.vsync) cmd += " --vsync";
-    if (s.fsr && !s.uhd) cmd += " --fsr";
+    if (s.fsr && !s.uhd) cmd += " --fsr";  // 4K rendering: nothing to upscale (the option is greyed out)
     if (s.sharpening > 0) {
         char sh[32];
         std::snprintf(sh, sizeof sh, " --sharpen %.2f", 2.0f * (1.0f - s.sharpening / 100.0f));
         cmd += sh;
     }
-    if (!s.uhd) {
+    if (!s.uhd) {  // 4K rendering is already 2160p (the option is greyed out)
         if (s.render_res == "720p") cmd += " --scale 0.6667";
         else if (s.render_res == "1440p") cmd += " --scale 1.3333";
         else if (s.render_res == "2160p") cmd += " --scale 2";
@@ -509,11 +536,16 @@ bool start_game(Game& g, const Settings& s, const std::string& log_path) {
         SetEnvironmentVariableW(L"DCP_USER_DIR", (u + L"/Documents/Dragons Crown Pro").c_str());
     }
     // Online settings (net.md 11.3). The lobby is only contacted when the game goes online.
-    set_env(L"DCP_LOBBY", trim(s.lobby));
+    const dcp::lobby_server::Effective lobby = s.effective_lobby();
+    set_env(L"DCP_LOBBY", lobby.url);
+    set_env(L"DCP_LOBBY_DIALECT", lobby.dialect);
     set_env(L"DCP_NP_NAME", s.name);
     set_env(L"DCP_UPNP", s.upnp ? "" : "0");
     set_env(L"DCP_CHAT", s.chat ? "" : "0");
-    set_env(L"DCP_OWN_CAMERA", s.own_camera ? "" : "0");
+    // Always one shared camera on the shared-server protocol; the saved checkbox is kept for the OpenCrown server.
+    set_env(L"DCP_OWN_CAMERA", s.own_camera && lobby.dialect != "saulob" ? "" : "0");
+    set_env(L"DCP_BOT_COOK", s.ally_cooking ? "" : "0");
+    set_env(L"DCP_BOT_COOK_SPEED", s.ally_cook_speed == 100 ? "" : std::to_string(s.ally_cook_speed));
     set_env(L"DCP_CONFIRM", s.confirm_circle ? "circle" : "");
     set_env(L"DCP_RUMBLE", s.rumble ? "" : "0");
     if (s.net_trace) set_env(L"DCP_NET_TRACE", "1");  // off leaves an inherited DCP_NET_TRACE alone
@@ -705,21 +737,33 @@ void heading(ImFont* font, const char* text) {
 struct ConnTest {
     std::mutex mu;
     bool running = false, have = false;
+    uint64_t gen = 0;  // bumped by clear(): a result from the previous server is dropped
     dcp::net::OnlineCheck result;
     std::thread th;
     ~ConnTest() {
         if (th.joinable()) th.join();
     }
-    void start(const Settings& s) {
+    void start(const Settings& s, const dcp::net::Identity& id) {
         if (th.joinable()) th.join();
-        running = true, have = false;
-        std::string url = trim(s.lobby), name = trim(s.name);
+        const dcp::lobby_server::Effective lobby = s.effective_lobby();
+        const dcp::net::Dialect d = dcp::net::parse_dialect(lobby.dialect.c_str());
+        std::string url = lobby.url, name = trim(s.name);
         bool upnp = s.upnp;
-        th = std::thread([this, url, name, upnp] {
-            dcp::net::OnlineCheck r = dcp::net::run_online_check(url, name, upnp, 3658);
+        uint64_t g;
+        {
             std::lock_guard<std::mutex> lk(mu);
-            result = r, have = true, running = false;
+            running = true, have = false, g = gen;
+        }
+        th = std::thread([this, url, name, upnp, d, id, g] {
+            dcp::net::OnlineCheck r = dcp::net::run_online_check(url, name, upnp, 3658, d, id);
+            std::lock_guard<std::mutex> lk(mu);
+            running = false;
+            if (g == gen) result = r, have = true;
         });
+    }
+    void clear() {
+        std::lock_guard<std::mutex> lk(mu);
+        ++gen, have = false, result = {};
     }
 };
 
@@ -733,27 +777,39 @@ struct FriendsJob {
     std::string action_msg;              // last action's result
     bool action_ok = false;
     uint64_t done_ms = 0;                // SDL_GetTicks of the last finished session
+    uint64_t gen = 0;                    // bumped by clear(): a session on the previous server is dropped
     std::thread th;
     ~FriendsJob() {
         if (th.joinable()) th.join();
     }
     void start(const Settings& s, const dcp::net::Identity& id, dcp::net::FriendsAction a = {}) {
         if (th.joinable()) th.join();
+        uint64_t g;
         {
             std::lock_guard<std::mutex> lk(mu);
-            running = true;
+            running = true, g = gen;
             if (a.kind != dcp::net::FriendsAction::None) action_msg.clear();
         }
-        std::string url = trim(s.lobby), name = trim(s.name);
-        th = std::thread([this, url, name, id, a] {
-            dcp::net::FriendsState r = dcp::net::run_friends_session(url, name, id, a);
+        const dcp::lobby_server::Effective lobby = s.effective_lobby();
+        const dcp::net::Dialect d = dcp::net::parse_dialect(lobby.dialect.c_str());
+        std::string url = lobby.url, name = trim(s.name);
+        th = std::thread([this, url, name, id, a, d, g] {
+            dcp::net::FriendsState r = dcp::net::run_friends_session(url, name, id, a, d);
             std::lock_guard<std::mutex> lk(mu);
+            if (g != gen) {  // the server changed meanwhile: done_ms stays 0, so the new one is asked at once
+                running = false;
+                return;
+            }
             if (r.ok) lists = r, have = true;
             error = r.ok ? "" : r.error;
             if (a.kind != dcp::net::FriendsAction::None)
                 action_ok = r.ok && r.action_ok, action_msg = r.ok ? r.action_msg : r.error;
             running = false, done_ms = SDL_GetTicks();
         });
+    }
+    void clear() {  // server changed: forget the old server's lists, friend code and messages
+        std::lock_guard<std::mutex> lk(mu);
+        ++gen, have = false, lists = {}, error.clear(), action_msg.clear(), action_ok = false, done_ms = 0;
     }
 };
 
@@ -769,10 +825,10 @@ struct BugJob {
     void start(const Settings& s, const dcp::net::Identity& id, const std::string& text, const std::string& log_path) {
         if (th.joinable()) th.join();
         running = true, result = {};
-        std::string url = trim(s.lobby), name = trim(s.name);
-        th = std::thread([this, url, name, id, text, log_path] {
+        std::string name = trim(s.name);  // always the OpenCrown report URL, whatever server is selected
+        th = std::thread([this, name, id, text, log_path] {
             std::string log = dcp::net::report_log(log_path, id);
-            dcp::net::BugReportResult r = dcp::net::send_bug_report(url, name, id, text, log, "launcher " __DATE__);
+            dcp::net::BugReportResult r = dcp::net::send_bug_report(name, id, text, log, "launcher " __DATE__);
             std::lock_guard<std::mutex> lk(mu);
             result = r, running = false, sent_new = r.ok;
         });
@@ -1158,6 +1214,14 @@ int main(int argc, char** argv) {
     const dcp::net::Identity ident = dcp::net::load_identity(user);
     FriendsJob friends;
     std::string add_code, confirm_remove;
+    // The server the cached friends lists / friend code / connection check belong to; on a change they are cleared.
+    auto lobby_key = [](const Settings& s) {
+        const dcp::lobby_server::Effective e = s.effective_lobby();
+        return e.url + "|" + e.dialect;
+    };
+    std::string cached_lobby = lobby_key(set);
+    bool lobby_editing = false;      // the Custom URL field has focus: wait until it is left before switching
+    bool open_server_note = false;   // the one-time "per server" note, opened at the top level below
     BugJob bug;
     std::string bug_text, bug_preview;
     UpdateJob upd;
@@ -1169,16 +1233,16 @@ int main(int argc, char** argv) {
         if (set.check_updates) upd.start_check();
     }
     bool ask_saves = !set.saves_chosen && !selftest;  // first start: where should saves go?
-    std::vector<dcp::save_check::Result> bad_saves;  // Play found unreadable saves
+    std::vector<dcp::save_check::Result> bad_saves;  // Play found unreadable saves: the "Save file problem" dialog
     std::string bad_saves_status;
     bool open_bad_saves = false;
-    int capture = -1;      // index into ctl.binds awaiting a key / mouse button
+    int capture = -1;    // index into ctl.binds awaiting a key / mouse button
     dcp::PadSetup pad_setup;
-    bool reset_pad_setups = false;
+    bool reset_pad_setups = false;  // "Reset to defaults" was pressed: Save also removes the controller setups
     bool first = true;
     int page = 0;          // index into the page names (sidebar)
-    int settings_tab = 2;
-    int settings_select = 0;
+    int settings_tab = 2;     // Settings: the tab shown when the sidebar entry is clicked (2 Display, 1 Controls)
+    int settings_select = 0;  // Settings: tab to force-select on the next frame (0 = none)
     std::string dump_buf = set.dump;
     std::vector<Check> checks = validate_dump(set.dump);
     int frames = 0;
@@ -1264,6 +1328,8 @@ int main(int argc, char** argv) {
                                             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus |
                                             ImGuiWindowFlags_NoBackground);
         const char* names[] = {"Game", "Controls", "Display", "Online", "Save Folder", "Report a Bug", "Update"};
+        // Sidebar order; indexes names (Update sits at the bottom). kSettings = one "Settings" entry for the Display
+        // and Controls pages, which it shows as tabs at the top.
         constexpr int kSettings = -1;
         const int order[] = {0, 4, kSettings, 3, 5};
         auto in_settings = [](int t) { return t == 1 || t == 2; };
@@ -1394,6 +1460,21 @@ int main(int argc, char** argv) {
                 }
                 ImGui::Spacing();
                 if (!dump_ok(checks)) ImGui::TextColored(kBad, "The dump folder is incomplete or not supported; the game cannot start.");
+                ImGui::Spacing();
+                ImGui::Separator();
+                ImGui::Spacing();
+                ImGui::Checkbox("Allies cook in camp", &set.ally_cooking);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Computer-controlled allies cook their own meals in the camp between stages.\n"
+                                      "Online, the host's setting counts. Applies the next time the game starts.");
+                ImGui::BeginDisabled(!set.ally_cooking);
+                ImGui::SetNextItemWidth(220 * scale);
+                if (ImGui::SliderInt("Ally cooking speed", &set.ally_cook_speed, 25, 200, "%d%%"))
+                    set.ally_cook_speed = std::clamp((set.ally_cook_speed + 2) / 5 * 5, 25, 200);  // steps of 5
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                    ImGui::SetTooltip("How fast the allies cook: 100%% is the normal pace, lower is slower, higher is faster.\n"
+                                      "Online, the host's setting counts. Applies the next time the game starts.");
+                ImGui::EndDisabled();
             } else if (t == 1) {
                 // A key on two actions is allowed (l1/r1 share Left Shift by default) but flagged. fairy_tap / pointer_tap
                 // only apply in their pointer modes, so it is not compared with the normal-mode actions.
@@ -1505,6 +1586,7 @@ int main(int argc, char** argv) {
                 }
                 ImGui::Spacing();
                 {
+                    // 4K rendering already draws at 2160p: greyed out showing 4K (the saved choice is kept).
                     static const char* const kResIds[] = {"720p", "native", "1440p", "2160p", "window"};
                     static const char* const kResNames[] = {"720p", "1080p (native)", "1440p", "4K", "Match window"};
                     int r = 1;
@@ -1537,6 +1619,8 @@ int main(int argc, char** argv) {
                     ImGui::SetTooltip("No tearing. On a 60 Hz display the game also keeps in step with the screen, so\n"
                                       "scrolling has no small hitch every few seconds. Leave it off on a G-Sync / FreeSync\n"
                                       "display. Adds a little input delay.");
+                // 4K rendering is already as large as any usual screen: FSR only upscales, so it would never apply.
+                // Greyed out: a flat grey box shown unticked (the saved choice is kept for when 4K is off again).
                 if (set.uhd) {
                     bool off = false;
                     ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.45f, 0.45f, 0.45f, 0.35f));
@@ -1603,11 +1687,52 @@ int main(int argc, char** argv) {
                     ImGui::SetNextItemWidth(w);
                     if (ImGui::InputText(id, buf, std::min(sizeof buf, cap + 1))) v = buf;
                 };
-                ImGui::TextUnformatted("Lobby server (introductions only; game traffic goes directly between players):");
-                text_field("##lobby", set.lobby, 400,
-                           -ImGui::CalcTextSize("Default").x - ImGui::GetStyle().FramePadding.x * 4);
-                ImGui::SameLine();
-                if (ImGui::Button("Default")) set.lobby = Settings::kDefaultLobby;
+                using dcp::lobby_server::Server;
+                ImGui::TextUnformatted("Server:");
+                if (ImGui::RadioButton("Shared server (play with DCP PC players)", set.server == Server::Shared))
+                    set.server = Server::Shared;
+                if (ImGui::RadioButton("OpenCrown server (OpenCrown players only)", set.server == Server::OpenCrown))
+                    set.server = Server::OpenCrown;
+                if (ImGui::RadioButton("Custom##server", set.server == Server::Custom)) set.server = Server::Custom;
+                lobby_editing = false;
+                if (set.server == Server::Custom) {
+                    ImGui::Indent();
+                    text_field("##lobby", set.lobby, 400,
+                               -ImGui::CalcTextSize("Default").x - ImGui::GetStyle().FramePadding.x * 4);
+                    lobby_editing = ImGui::IsItemActive();
+                    ImGui::SameLine();
+                    if (ImGui::Button("Default")) set.lobby = Settings::kDefaultLobby;
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextUnformatted("Protocol:");
+                    ImGui::SameLine();
+                    if (ImGui::RadioButton("OpenCrown##proto", set.lobby_dialect != "saulob"))
+                        set.lobby_dialect = "opencrown";
+                    ImGui::SameLine();
+                    if (ImGui::RadioButton("Shared-server protocol##proto", set.lobby_dialect == "saulob"))
+                        set.lobby_dialect = "saulob";
+                    ImGui::Unindent();
+                }
+                ImGui::PushStyleColor(ImGuiCol_Text, kDim);  // wrapped: one line on a wide window
+                ImGui::TextWrapped("%s",
+                                   set.server == Server::Shared
+                                       ? "Separate cameras are off on this server. Friends lists are per server. Room "
+                                         "chat only reaches OpenCrown players."
+                                   : set.server == Server::OpenCrown
+                                       ? "Only OpenCrown players meet here; separate cameras and room chat work for "
+                                         "everyone."
+                                   : set.lobby_dialect == "saulob"
+                                       ? "A server you run or were given, speaking the shared server's protocol. "
+                                         "Separate cameras are off there."
+                                       : "A server you run or were given, speaking the OpenCrown protocol.");
+                ImGui::PopStyleColor();
+                if (set.server == Server::Shared && !set.server_note_seen) open_server_note = true;
+                // Another server: the friends lists, friend code and connection check belong to the old one.
+                if (!lobby_editing && lobby_key(set) != cached_lobby) {
+                    cached_lobby = lobby_key(set);
+                    friends.clear(), conn.clear();
+                    add_code.clear(), confirm_remove.clear();
+                }
+                ImGui::Spacing();
                 ImGui::AlignTextToFramePadding();
                 ImGui::TextUnformatted("Player name:");
                 ImGui::SameLine();
@@ -1625,8 +1750,22 @@ int main(int argc, char** argv) {
                 ImGui::Checkbox("Room text chat", &set.chat);
                 ImGui::SameLine();
                 ImGui::TextColored(kDim, "the chat key (Controls) in an online room; /mute <name> in chat");
-                ImGui::Checkbox("Separate cameras when I host", &set.own_camera);
-                if (ImGui::IsItemHovered())
+                // Forced off on the shared-server protocol. Greyed out and shown unticked like FSR under 4K; the
+                // saved choice is kept for when the OpenCrown server is selected again.
+                const bool shared_cam = set.shared_protocol();
+                if (shared_cam) {
+                    bool off = false;
+                    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.45f, 0.45f, 0.45f, 0.35f));
+                    ImGui::PushStyleVar(ImGuiStyleVar_DisabledAlpha, 0.35f);
+                    ImGui::BeginDisabled();
+                    ImGui::Checkbox("Separate cameras when I host (OpenCrown server only)", &off);
+                    ImGui::EndDisabled();
+                    ImGui::PopStyleVar();
+                    ImGui::PopStyleColor();
+                } else {
+                    ImGui::Checkbox("Separate cameras when I host", &set.own_camera);
+                }
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                     ImGui::SetTooltip("Online adventures: each player's screen follows their own character, and everyone\n"
                                       "is held at a fight until its enemies are defeated. The host's setting counts for the\n"
                                       "whole room; a player on an older version keeps everyone on one camera.");
@@ -1641,7 +1780,7 @@ int main(int argc, char** argv) {
                     testing = conn.running;
                 }
                 ImGui::BeginDisabled(testing);
-                if (ImGui::Button(testing ? "Testing..." : "Test connection")) conn.start(set);
+                if (ImGui::Button(testing ? "Testing..." : "Test connection")) conn.start(set, ident);
                 ImGui::EndDisabled();
                 {
                     std::lock_guard<std::mutex> lk(conn.mu);
@@ -1917,6 +2056,33 @@ int main(int argc, char** argv) {
             if (ImGui::Button("Open log")) open_in_explorer(log_path);
             ImGui::SameLine();
             if (ImGui::Button("Close")) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+        // First time on the Online page with the shared server: friends are per server. Once, saved in
+        // launcher.ini as server_note_seen; never on top of another dialog.
+        if (open_server_note && !set.server_note_seen && !selftest &&
+            !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel))
+            ImGui::OpenPopup("Shared server");
+        open_server_note = false;
+        ImGui::SetNextWindowSize(ImVec2(io.DisplaySize.x * 0.6f, 0), ImGuiCond_Always);
+        ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always,
+                                ImVec2(0.5f, 0.5f));
+        if (ImGui::BeginPopupModal("Shared server", nullptr, ImGuiWindowFlags_NoResize)) {
+            ImGui::TextWrapped("You are on the shared server, where OpenCrown players and DCP PC players meet.");
+            ImGui::Spacing();
+            ImGui::TextWrapped("Your friends list and friend code are per server: you get a new friend code here, "
+                               "and friends from the OpenCrown server stay there. Switch back to the OpenCrown server "
+                               "on this page any time to see them again.");
+            ImGui::Spacing();
+            ImGui::PushStyleColor(ImGuiCol_Text, kDim);
+            ImGui::TextWrapped("Room chat only reaches OpenCrown players, and separate cameras are off on this server.");
+            ImGui::PopStyleColor();
+            ImGui::Spacing();
+            if (ImGui::Button("OK")) {
+                set.server_note_seen = true;
+                save_settings(settings_path, set);
+                ImGui::CloseCurrentPopup();
+            }
             ImGui::EndPopup();
         }
         // First start: ask where the saves go (once; later changes on the Save Folder page). Cancelling the folder

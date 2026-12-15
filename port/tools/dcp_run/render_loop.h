@@ -16,11 +16,11 @@ struct RenderOptions {
     SdlInputPump* input = nullptr;                          // live keyboard/mouse/gamepad source, or null
     std::string input_dir;                                  // folder of input.ini (button-prompt labels)
     std::string renderer = "auto";                          // auto (SDL GPU, OpenGL fallback) | gpu | gl
-    bool vsync = false;
-    bool fsr = false;
+    bool vsync = false;                                     // vsync present; on a ~60 Hz display the game follows it
+    bool fsr = false;                                       // FSR 1 upscale when the window is larger (SDL GPU only)
     float sharpness = -1;                                   // RCAS sharpening stops (0 = sharpest), < 0 = off
     float scale = 1;                                        // render targets at scale x the game's size
-    bool scale_window = false;
+    bool scale_window = false;                              // scale = the window's size / the game's (overrides scale)
     int game_w = 1920, game_h = 1080;                       // the game's output size (3840x2160 with --4k)
 };
 

@@ -5,6 +5,7 @@
 #include <vector>
 
 
+#include "hle/camp_bots.h"
 #include "hle/kernel/pure.h"
 
 using namespace dcp::hle;
@@ -90,6 +91,19 @@ int main() {
     CHECK(!parse_input_script("10 JUMP\n", &ev, &bad) && bad == 1);
     CHECK(!parse_input_script("10\n", &ev, &bad) && bad == 1);
     CHECK(parse_input_script("", &ev, &bad) && ev.empty());
+
+    // Camp bots: the player's pace (launcher "Ally cooking speed", DCP_BOT_COOK_SPEED) and how it scales a step.
+    {
+        using dcp::camp_bots::cook_speed_percent, dcp::camp_bots::cook_frames;
+        CHECK(cook_speed_percent(nullptr) == 100 && cook_speed_percent("") == 100 && cook_speed_percent("abc") == 100);
+        CHECK(cook_speed_percent("50") == 50 && cook_speed_percent("200") == 200 && cook_speed_percent("75%") == 75);
+        CHECK(cook_speed_percent("10") == 25 && cook_speed_percent("0") == 25 && cook_speed_percent("999999999") == 200);
+        CHECK(cook_speed_percent("-50") == 100 && cook_speed_percent("50x") == 100 && cook_speed_percent("1.5") == 100);
+        for (float n : {1.f, 5.f, 8.f, 14.f, 23.7f}) CHECK(cook_frames(n, 0.75f, 100) == (int(n / 0.75f + 0.5f) < 1 ? 1 : int(n / 0.75f + 0.5f)));
+        CHECK(cook_frames(6.f, 0.75f, 100) == 8 && cook_frames(6.f, 0.75f, 50) == 16 && cook_frames(6.f, 0.75f, 200) == 4);
+        CHECK(cook_frames(6.f, 0.75f, 25) == 32 && cook_frames(20.f, 1.f, 100) == 20 && cook_frames(20.f, 1.f, 200) == 10);
+        CHECK(cook_frames(1.f, 0.75f, 200) == 1 && cook_frames(0.2f, 1.f, 200) == 1);  // never below one frame
+    }
 
     std::printf("hle: %d failures\n", g_fail);
     return g_fail ? 1 : 0;

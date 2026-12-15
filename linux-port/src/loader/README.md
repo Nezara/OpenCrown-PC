@@ -59,13 +59,6 @@ per-site thunk that computes the value from a per-thread block (located through 
 jumps back. Sites too short for a 5-byte call get an `int3` patch and are handled by the vectored exception handler
 (slow, but rare). Setting the real fs base on Windows is not possible in user mode, so we do not take that route.
 
-## Status
-On the user's eboot, `dcp_run --dry` prints: base 0x400000, 3 segments, image 0xec4000, relocs 64=97, JUMP_SLOT=476
-and RELATIVE=378779 (no other types), 475 stubs + 1 hle + 5 data, 55 unknown NIDs (unnamed libSceNpToolkit2
-C++ API). The real run reaches `main` (0x496f0) and faults at `eboot+0x49785` (`test byte [rax+r13*2], 2`). The cause
-is that the stubbed `libc::_Getpctype` returns NULL in place of a ctype table. The first shims to write are therefore
-libc (memset, strncpy, _Getpctype, ...), followed by the kernel memory calls.
-
 # Layer 2: libc.prx as a module, kernel + service shims (`src/hle/`)
 
 **libc path: LLE.** The user's `sce_module/libc.prx` is a decrypted fake-signed SELF like the eboot (ET_SCE_DYNAMIC,
@@ -88,17 +81,13 @@ CRITICAL_SECTION with lazy static init, cond, keys, once, event flags, equeue cr
 -> dump folder; other mounts ENOENT, writes EACCES; fd 1/2 -> host), kernel/misc (errno, TLS, time, sleep, proc param,
 signals inert, stack-chk / debug traps), services (sysmodule load ok, user service = user 1, libc heap trace info).
 
-**Status:** `dcp_run` runs libc init and main, creates the CRI / render threads, opens `/app0/DRACRO.cpk`, reaches
-the frame runner (`sceVideoOutWaitVblank` in FUN_005a1f60) and the first `sceGnmSubmitCommandBuffers`, and keeps
-running (no fault in 60 s). Visible state: save mount stubbed -> `/SAVE0.DAT` ENOENT -> error dialog (stubbed) loop.
 
 # Layer 3: save data, dialogs, pad, frame pacing (`src/hle/`)
 
 `dcp_run <eboot.bin> [--input script.txt] [--frames N]`; `DCP_SAVE_ROOT` overrides the save root (tests must set it),
 `DCP_PROBE=68840*,42b470,...` arms int3 probes at eboot vaddrs (one-shot, or every hit with `*`; logs frame + args).
 
-- **SaveData** (`savedata.cpp`): `<root>/SAVEDATA00/` (root = `%USERPROFILE%\Documents\Dragons Crown Pro\saves`, PLAN
-  rule 0). Mount2 -> `/savedataN`, which the kernel file shims open read-write (create/trunc/append, ftruncate, mkdir,
+- **SaveData** (`savedata.cpp`): `<root>/SAVEDATA00/` (root = `%USERPROFILE%\Documents\Dragons Crown Pro\saves`). Mount2 -> `/savedataN`, which the kernel file shims open read-write (create/trunc/append, ftruncate, mkdir,
   unlink, rename); `/app0` stays read-only. SAVEn.DAT bytes are the game's own; sidecars `sce_sys/param.bin` (raw
   0x530 B param) and `sce_sys/icon0.png`. Error codes as the SDK (NOT_FOUND 0x809f0008 on a missing read mount).
 - **Dialogs** (`dialogs.cpp`): Error/Msg/SaveData/Signin share NONE -> INITIALIZED -> RUNNING -> FINISHED (first poll)
@@ -110,7 +99,3 @@ running (no fault in 60 s). Visible state: save mount stubbed -> `/SAVE0.DAT` EN
   submits execute only EOP / RELEASE_MEM / WRITE_DATA label writes so the RenderDLThread fences complete. Direct
   memory is mapped below 1 TiB because those packets carry 40-bit addresses. A `FRAME` line every 60 flips.
 
-**Status:** with the shadPS4 oracle save in a scratch root: save read at vblank 51, OPENING attract loop (scenes
-01..08), Options + Cross -> TITLE (vblank 668) -> INN (1553) -> TOWN (1919), 5600 frames, 1 flip per vblank, no fault.
-With an empty root the game creates SAVEDATA00 and writes a valid SAVE0.DAT (0x20eb18 B, CRC ok). Still stubbed:
-libSceFont (no glyphs), AudioOut, NpTrophy, Net/Http, 55 NpToolkit2 NIDs; nothing is drawn.

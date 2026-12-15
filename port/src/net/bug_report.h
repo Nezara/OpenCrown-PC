@@ -38,6 +38,15 @@ std::string report_log(const std::string& log_path, const Identity& id);
 // True when the identity secret may be sent to this lobby URL: wss://, or plain ws:// to this PC / a LAN address.
 bool lobby_url_safe_for_secret(const std::string& url);
 
+// Reports always go to OpenCrown's own server in our own protocol, whichever lobby the player picked (nothing
+// of this reaches another operator's server). Same URL as the launcher's
+// default lobby (tools/launcher/main.cpp kDefaultLobby).
+constexpr const char* kReportUrl = "wss://opencrown-lobby.networkhandler.workers.dev/";
+
+// To kReportUrl ($DCP_LOBBY and $DCP_LOBBY_DIALECT are not read).
+BugReportResult send_bug_report(const std::string& name, const Identity& id, const std::string& text,
+                                const std::string& log, const std::string& version);
+// To an explicit OpenCrown-protocol lobby (tests, the mock lobby).
 BugReportResult send_bug_report(const std::string& lobby_url, const std::string& name, const Identity& id,
                                 const std::string& text, const std::string& log, const std::string& version);
 

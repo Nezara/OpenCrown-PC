@@ -1,4 +1,4 @@
-// Online session trace, see net_trace.h. Addresses are eboot-relative (q.py); field offsets from
+// Online session trace, see net_trace.h. Addresses are eboot-relative; field offsets from
 // notes/map/town_session.md 2-3 and the asm quoted next to each site. Diagnostics only: nothing here changes what the
 // game decides (every hook runs the displaced instruction unchanged and only reads memory).
 #include "net_trace.h"

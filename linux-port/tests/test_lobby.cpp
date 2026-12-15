@@ -5,15 +5,19 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cctype>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "net/bug_report.h"
 #include "net/chat.h"
@@ -23,6 +27,7 @@
 #include "net/lobby_client.h"
 #include "net/lobby_server.h"
 #include "net/online_check.h"
+#include "net/saulob_dialect.h"
 #include "net/ws.h"
 
 using namespace dcp::net;
@@ -506,7 +511,379 @@ static void test_seat_grace(const std::string& url, const std::string& expiry_ur
     CHECK(hello(b3, "GraceGuest", B, sb, 41022) == 0 && resume(b3, room, 0x20).get("err").as_int() == int32_t(0x80550d0f));
 }
 
+// ---- Shared DCP PC lobby (saulob dialect) ----
+// $DCP_SAULOB_TEST_URL=ws://127.0.0.1:8790/ runs this walk against that server's own code run locally
+// (`node local/server.js` in its server/lobby). Our ops go out through saulob::to_theirs and come back through
+// reply_to_ours / event_to_ours, so the checks read our shapes - exactly what matching2 sees.
+namespace sd = dcp::net::saulob;
+
+struct SaulobClient {
+    ws::Conn s;
+    ws::Reader rd;
+    std::vector<Json> inbox;                   // raw text frames
+    std::vector<std::string> bins;             // binary frames
+    int pongs = 0;
+    int seq = 1;
+    std::map<int, std::string> ops;            // seq -> our op
+    explicit SaulobClient(const std::string& url) {
+        std::string err;
+        if (!s.open(url, 5000, &err)) std::printf("connect failed: %s\n", err.c_str());
+    }
+    void close() { s.close(); }
+    int send(const std::string& our_op, const Json& ours) {
+        sd::Outbound o = sd::to_theirs(our_op, ours);
+        Json b = o.body;
+        b["op"] = o.op, b["seq"] = seq, ops[seq] = our_op;
+        s.send_all(ws::encode_frame(ws::kText, b.dump(), true));
+        return seq++;
+    }
+    int send_raw(Json theirs) {  // already theirs (hello)
+        ops[seq] = theirs.get("op").as_string();
+        theirs["seq"] = seq;
+        s.send_all(ws::encode_frame(ws::kText, theirs.dump(), true));
+        return seq++;
+    }
+    void pump(int ms) {
+        auto end = Clock::now() + std::chrono::milliseconds(ms);
+        while (Clock::now() < end) {
+            if (!s.readable(2)) continue;
+            char buf[16384];
+            int n = s.recv(buf, sizeof buf);
+            if (n <= 0) return;
+            rd.feed(buf, size_t(n));
+            ws::Opcode op;
+            std::string p;
+            while (rd.next(&op, &p)) {
+                Json j;
+                if (op == ws::kBinary) bins.push_back(p);
+                else if (op == ws::kText && p == "pong") ++pongs;
+                else if (op == ws::kText && Json::parse(p, &j)) inbox.push_back(j);
+            }
+        }
+    }
+    // Our reply for seq r (with "err" = the mapped code); null after 2 s.
+    Json reply(int r) {
+        for (int i = 0; i < 200; ++i) {
+            for (size_t k = 0; k < inbox.size(); ++k)
+                if (inbox[k].get("re").is_number() && inbox[k].get("re").as_int() == r) {
+                    Json raw = inbox[k];
+                    inbox.erase(inbox.begin() + long(k));
+                    const std::string op = ops[r];
+                    Json o = sd::reply_to_ours(op, raw);
+                    o["err"] = int64_t(sd::map_error(raw.get("code").as_string(), op));
+                    return o;
+                }
+            pump(10);
+        }
+        return Json();
+    }
+    // Next translated event called `ev` (ours); dropped / other events stay or are skipped. Null after 2 s.
+    Json event(const std::string& ev) {
+        for (int i = 0; i < 200; ++i) {
+            for (size_t k = 0; k < inbox.size(); ++k) {
+                if (!inbox[k].has("ev")) continue;
+                auto t = sd::event_to_ours(inbox[k].get("ev").as_string(), inbox[k]);
+                if (t && t->first == ev) {
+                    inbox.erase(inbox.begin() + long(k));
+                    return t->second;
+                }
+            }
+            pump(10);
+        }
+        return Json();
+    }
+};
+
+static std::string dr_frame(const std::string& key_hex, uint16_t member, const std::string& payload) {
+    std::vector<uint8_t> key;
+    hex_decode(key_hex, &key);
+    std::string f = "DR";
+    f += char(1), f += char(1);
+    for (int i = 0; i < 4; ++i) f += char(key.size() == 16 ? key[size_t(i)] : 0);  // token: key bytes 0..3 (BE u32)
+    f += char(member >> 8), f += char(member & 0xff);
+    f += std::string("\0\0\0\1", 4);                                               // sequence
+    f += char(payload.size() >> 8), f += char(payload.size() & 0xff);
+    return f + payload;
+}
+
+static void test_saulob(const std::string& url) {
+    std::printf("test_lobby: shared lobby walk against %s\n", url.c_str());
+    std::mt19937_64 rnd(std::random_device{}() ^ uint64_t(Clock::now().time_since_epoch().count()));
+    auto secret = [&] {
+        std::string s;
+        char t[17];
+        for (int i = 0; i < 4; ++i) std::snprintf(t, sizeof t, "%016llx", (unsigned long long)rnd()), s += t;
+        return s;
+    };
+    const std::string host = sd::url_host(url);
+    auto hello_of = [&](const char* name, uint64_t acc, const std::string& sec) {
+        sd::HelloParams p;
+        p.name = name, p.account = acc, p.secret = sec, p.host = host;
+        Json h = sd::hello_body(p);
+        h["op"] = "hello";
+        return h;
+    };
+    // A uses bit 63 (the shared server knows it without); B and C are below 2^63 like that server's own ids.
+    const uint64_t A = rnd() | 0x8000000000000001ull, B = sd::effective_account(rnd() | 1),
+                   C = sd::effective_account(rnd() | 1);
+    const std::string sa = secret(), sb = secret(), sc = secret();
+
+    SaulobClient a(url), b(url);
+    Json r = a.reply(a.send_raw(hello_of("SHost", A, sa)));
+    CHECK(r.get("err").as_int() == 0 && r.get("verified").as_bool());
+    CHECK(r.get("account_id").as_u64() == sd::effective_account(A) && r.get("friend_code").as_string().size() == 9);
+    CHECK(!r.get("your_ip").as_string().empty());
+    CHECK(r.get("capabilities").get("relay_supported").as_bool() &&
+          r.get("capabilities").get("relay_max_payload").as_int() >= 1200);
+    const std::string my_ip = r.get("your_ip").as_string();
+    CHECK(b.reply(b.send_raw(hello_of("SGuest", B, sb))).get("err").as_int() == 0);
+    {  // the same account with another secret is refused, and a second hello on a socket too
+        SaulobClient x(url);
+        CHECK(uint32_t(x.reply(x.send_raw(hello_of("SHost", A, secret()))).get("err").as_int()) == 0x80550c07);
+        CHECK(a.reply(a.send_raw(hello_of("SHost", A, sa))).get("err").as_int() != 0);
+    }
+    a.s.send_all(ws::encode_frame(ws::kText, "ping", true));  // text keepalive
+    for (int i = 0; i < 100 && !a.pongs; ++i) a.pump(10);
+    CHECK(a.pongs == 1);
+
+    // Host creates a room like the game (ours: create_room), with a private attr that must not go out.
+    int64_t packed = (34 << 7) | (3 << 5);
+    Json cr;
+    cr["world_id"] = 1, cr["max_slot"] = 4, cr["flag_attr"] = int64_t(0x86000000u);
+    Json ia = Json::array();
+    for (int i = 0; i < 7; ++i) ia.push(iattr(0x4c + i, i == 0 ? 5 : 0));
+    ia.push(iattr(0x53, packed));
+    ia.push(iattr(0x7f01, 1));
+    cr["int_attrs"] = ia;
+    Json bi = Json::array(), be = Json::array();
+    bi.push(attr(0x57, std::string(0x78 * 2, 'a')));
+    be.push(attr(0x55, "c0ffee"));
+    cr["bin_internal"] = bi, cr["bin_external"] = be, cr["member_bin_internal"] = Json::array();
+    r = a.reply(a.send("create_room", cr));
+    CHECK(r.get("err").as_int() == 0 && r.get("member_id").as_int() == 0x10);
+    Json room = r.get("room");
+    const std::string room_id = room.get("room_id").as_string(), code = room.get("join_code").as_string();
+    const std::string key = room.get("key").as_string();
+    CHECK(!room_id.empty() && code.size() == 6 && key.size() == 32 && room.get("owner").as_int() == 0x10);
+    CHECK(room.get("members").size() == 1 && room.get("members").at(0).get("account_id").as_u64() == sd::effective_account(A));
+    CHECK(room.get("bin_internal").at(0).get("data").as_string().size() == 0xf0);
+    bool priv = false;
+    for (const Json& e : room.get("int_attrs").elems()) priv |= e.get("id").as_int() >= 0x7f00;
+    CHECK(!priv && room.get("int_attrs").size() == 8);
+
+    // Search: by the game's filter, and by code (the launcher's join code).
+    Json s;
+    s["world_id"] = 1, s["start"] = 1, s["max"] = 20, s["flag_filter"] = 0, s["flag_attr"] = int64_t(0x64000000);
+    Json f = Json::array(), fo;
+    fo["id"] = 0x53, fo["op"] = 1, fo["value"] = packed;
+    f.push(fo);
+    s["filters"] = f;
+    r = b.reply(b.send("search", s));
+    CHECK(r.get("err").as_int() == 0 && r.get("rooms").size() >= 1);
+    bool found = false;
+    for (const Json& e : r.get("rooms").elems())
+        found |= e.get("room_id").as_string() == room_id && e.get("owner_name").as_string() == "SHost" &&
+                 e.get("bin_external").at(0).get("data").as_string() == "c0ffee" && e.get("cur_members").as_int() == 1;
+    CHECK(found);
+    Json sc2;
+    sc2["join_code"] = code;
+    r = b.reply(b.send("search", sc2));
+    CHECK(r.get("rooms").size() == 1 && r.get("rooms").at(0).get("owner_account_id").as_u64() == sd::effective_account(A));
+
+    // Join by code: member 0x20; the host is told with the guest's account.
+    Json jc;
+    jc["join_code"] = code;
+    r = b.reply(b.send("join", jc));
+    CHECK(r.get("err").as_int() == 0 && r.get("member_id").as_int() == 0x20 && r.get("room").get("members").size() == 2);
+    CHECK(r.get("room").get("key").as_string() == key);
+    Json ev = a.event("member_joined");
+    CHECK(ev.get("member").get("member_id").as_int() == 0x20 && ev.get("member").get("account_id").as_u64() == B);
+    CHECK(uint32_t(b.reply(b.send("join", jc)).get("err").as_int()) == 0x80550c06);  // already in a room
+
+    // udp: both report a port (+ a LAN candidate from B); each gets the other as a translated `signal` with account.
+    Json ea, eb;
+    ea["port"] = 40001, ea["bound_port"] = 40001;
+    eb["port"] = 40002, eb["bound_port"] = 40002, eb["local_ip"] = "192.168.1.20", eb["local_port"] = 40002;
+    CHECK(a.reply(a.send("endpoint", ea)).get("port").as_int() == 40001);
+    CHECK(b.reply(b.send("endpoint", eb)).get("port").as_int() == 40002);
+    Json sig_a = a.event("signal");
+    for (int i = 0; i < 5 && sig_a.get("port").as_int() != 40002; ++i) sig_a = a.event("signal");
+    CHECK(sig_a.get("member_id").as_int() == 0x20 && sig_a.get("account_id").as_u64() == B);
+    CHECK(sig_a.get("ip").as_string() == my_ip && sig_a.get("port").as_int() == 40002);
+    CHECK(sig_a.get("local_ip").as_string() == "192.168.1.20" && sig_a.get("local_port").as_int() == 40002);  // same NAT
+    Json sig_b = b.event("signal");
+    CHECK(sig_b.get("member_id").as_int() == 0x10 && sig_b.get("account_id").as_u64() == sd::effective_account(A) &&
+          sig_b.get("port").as_int() == 40001);
+
+    // Room data: external answers ok, internal fans out to the guest as room_internal_updated.
+    Json sx;
+    sx["room_id"] = room_id;
+    Json ia2 = Json::array();
+    ia2.push(iattr(0x4c, 9));
+    sx["int_attrs"] = ia2, sx["bin_external"] = Json::array();
+    CHECK(a.reply(a.send("set_room_external", sx)).get("err").as_int() == 0);
+    Json si;
+    si["room_id"] = room_id, si["flag_filter"] = 0, si["flag_attr"] = 0;
+    Json bi2 = Json::array();
+    bi2.push(attr(0x57, std::string(0x78 * 2, 'b')));
+    si["bin_internal"] = bi2;
+    CHECK(a.reply(a.send("set_room_internal", si)).get("err").as_int() == 0);
+    ev = b.event("room_internal_updated");
+    CHECK(ev.get("room_id").as_string() == room_id && ev.get("bin_internal").at(0).get("data").as_string() == std::string(0xf0, 'b'));
+    CHECK(uint32_t(b.reply(b.send("set_room_internal", si)).get("err").as_int()) == 0x80550c05);  // not the owner
+
+    // Chat: echoed to the whole room including the sender (our UI shows the echo, so it stays).
+    Json ch;
+    ch["room_id"] = room_id, ch["text"] = "  hello\x01 room  ";
+    CHECK(a.reply(a.send("chat", ch)).get("err").as_int() == 0);
+    ev = b.event("chat");
+    CHECK(ev.get("member_id").as_int() == 0x10 && ev.get("account_id").as_u64() == sd::effective_account(A) &&
+          ev.get("name").as_string() == "SHost" && ev.get("text").as_string().find("hello") != std::string::npos);
+    CHECK(a.event("chat").get("member_id").as_int() == 0x10);
+    // Presence (friends' "join" data) and friends: accepted by the shared server's own friend list.
+    Json pr;
+    pr["game_data"] = "aabb", pr["status"] = "cc";
+    CHECK(a.reply(a.send("set_presence", pr)).get("err").as_int() == 0);
+    Json pc;
+    pc["game_data"] = "";  // Toolkit2 "clear presence"
+    CHECK(b.reply(b.send("set_presence", pc)).get("err").as_int() == 0);
+    CHECK(b.reply(b.send("friend_list", Json::object())).get("err").as_int() == 0);
+    CHECK(b.reply(b.send("worlds", Json::object())).get("worlds").at(0).get("world_id").as_int() == 1);
+
+    // A LobbyClient in the saulob dialect joins as a third member: envelope, binary frames both ways.
+    LobbyClient lc(url, Dialect::Saulob);
+    std::vector<std::string> lc_bins;
+    std::mutex lc_mu;
+    lc.set_binary_handler([&](const uint8_t* p, size_t n) {
+        std::lock_guard<std::mutex> lk(lc_mu);
+        lc_bins.emplace_back(reinterpret_cast<const char*>(p), n);
+    });
+    auto lc_wait = [&](uint32_t rid, const std::string& our_op) {
+        LobbyMessage m;
+        for (int i = 0; i < 300; ++i) {
+            while (lc.poll(&m))
+                if (m.kind == LobbyMessage::Response && m.rid == rid) {
+                    Json o = sd::reply_to_ours(our_op, m.body);
+                    o["err"] = int64_t(m.err);
+                    return o;
+                }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return Json();
+    };
+    Json lh = hello_of("SThird", C, sc);  // already theirs
+    Json lr = lc_wait(lc.request("hello", lh), "hello");
+    CHECK(lr.get("err").as_int() == 0 && lr.get("code").as_string() == "ok" && lr.get("account_id").as_u64() == C);
+    sd::Outbound jo = sd::to_theirs("join", jc);
+    lr = lc_wait(lc.request(jo.op, jo.body), "join");
+    CHECK(lr.get("err").as_int() == 0 && lr.get("member_id").as_int() == 0x30);
+    sd::Outbound eo = sd::to_theirs("endpoint", ea);
+    eo.body["port"] = 40003;
+    CHECK(lc_wait(lc.request(eo.op, eo.body), "endpoint").get("err").as_int() == 0);
+    const std::string payload = std::string("DN\x01\x05", 4) + std::string(12, '\x11');  // a PING-sized 'DN' datagram
+    a.s.send_all(ws::encode_frame(ws::kBinary, dr_frame(key, 0x30, payload), true));  // host -> third via relay
+    bool got_bin = false;
+    for (int i = 0; i < 200 && !got_bin; ++i) {
+        {
+            std::lock_guard<std::mutex> lk(lc_mu);
+            for (const std::string& fb : lc_bins)
+                got_bin |= fb.size() == 16 + payload.size() && fb.substr(0, 4) == std::string("DR\x01\x01", 4) &&
+                           uint8_t(fb[8]) == 0 && uint8_t(fb[9]) == 0x10 && fb.substr(16) == payload;  // sender 0x10
+        }
+        LobbyMessage m;
+        while (lc.poll(&m)) {}
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(got_bin);
+    const std::string fr = dr_frame(key, 0x10, payload);
+    CHECK(lc.send_binary(reinterpret_cast<const uint8_t*>(fr.data()), fr.size()));  // third -> host
+    for (int i = 0; i < 200 && a.bins.empty(); ++i) a.pump(10);
+    CHECK(a.bins.size() == 1 && a.bins[0].size() == fr.size() && uint8_t(a.bins[0][9]) == 0x30 &&
+          a.bins[0].substr(16) == payload);
+    lc.check_link();  // text "ping" probe: the "pong" must count as traffic (no drop after 5 s)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5600));
+    CHECK(lc.connected());
+    {
+        LobbyMessage m;
+        bool lost = false;
+        while (lc.poll(&m)) lost |= m.kind == LobbyMessage::Lost || m.kind == LobbyMessage::Down;
+        CHECK(!lost);
+    }
+
+    // Owner leaves: B becomes owner; owner change comes before the peer going and the member leaving.
+    a.pump(100), b.pump(100);
+    a.inbox.clear(), b.inbox.clear();
+    Json lv;
+    lv["room_id"] = room_id;
+    CHECK(a.reply(a.send("leave", lv)).get("err").as_int() == 0);
+    b.pump(200);
+    std::vector<std::string> order;
+    for (const Json& m : b.inbox)
+        if (m.has("ev")) order.push_back(m.get("ev").as_string());
+    ev = b.event("owner_changed");
+    CHECK(ev.get("prev").as_int() == 0x10 && ev.get("new").as_int() == 0x20);
+    CHECK(b.event("signal_dead").get("member_id").as_int() == 0x10);
+    ev = b.event("member_left");
+    CHECK(ev.get("member_id").as_int() == 0x10 && ev.get("cause").as_int() == 0);
+    auto at = [&](const char* e) { return std::find(order.begin(), order.end(), e) - order.begin(); };
+    CHECK(at("room.owner") < at("peer.gone") && at("peer.gone") < at("room.member_left") &&
+          at("room.member_left") < long(order.size()));
+
+    // Reconnect + room.resume: B's socket drops without a leave; a new socket says hello and retakes seat 0x20.
+    b.close();
+    SaulobClient b2(url);
+    CHECK(b2.reply(b2.send_raw(hello_of("SGuest", B, sb))).get("err").as_int() == 0);
+    Json rs;
+    rs["room_id"] = room_id, rs["member_id"] = 0x20;
+    r = b2.reply(b2.send("resume", rs));
+    CHECK(r.get("err").as_int() == 0 && r.get("member_id").as_int() == 0x20 && r.get("room").get("key").as_string() == key);
+    CHECK(r.get("room").get("owner").as_int() == 0x20 && r.get("room").get("members").size() == 2);
+    Json sg = b2.event("signal");  // a fresh peer event for the third member
+    CHECK(sg.get("member_id").as_int() == 0x30 && sg.get("account_id").as_u64() == C && sg.get("port").as_int() == 40003);
+    CHECK(uint32_t(b2.reply(b2.send("resume", rs)).get("err").as_int()) == 0x80550c06);  // in_room
+    {
+        SaulobClient x(url);
+        CHECK(x.reply(x.send_raw(hello_of("SOther", rnd() | 1, secret()))).get("err").as_int() == 0);
+        CHECK(uint32_t(x.reply(x.send("resume", rs)).get("err").as_int()) == 0x80550d0f);  // not its seat
+    }
+    CHECK(b2.reply(b2.send("leave", lv)).get("err").as_int() == 0);
+    sd::Outbound lo = sd::to_theirs("leave", lv);
+    CHECK(lc_wait(lc.request(lo.op, lo.body), "leave").get("err").as_int() == 0);
+    CHECK(b2.reply(b2.send("join", jc)).get("err").as_int() == int32_t(0x80550d0f));  // room ended with its last member
+
+    // Launcher tools in this dialect: friends session (request by code, accept) and the connection test.
+    Identity ida, idb;
+    ida.ok = idb.ok = true;
+    ida.account_id = A, ida.secret = sa, idb.account_id = B, idb.secret = sb;
+    FriendsState fa = run_friends_session(url, "SHost", ida, {}, Dialect::Saulob);
+    CHECK(fa.ok && fa.code.size() == 9);
+    FriendsState fb = run_friends_session(url, "SGuest", idb, {FriendsAction::Request, fa.code}, Dialect::Saulob);
+    CHECK(fb.ok && fb.action_ok && fb.outgoing.size() == 1);
+    fa = run_friends_session(url, "SHost", ida, {FriendsAction::Accept, u64_str(B)}, Dialect::Saulob);
+    CHECK(fa.ok && fa.action_ok && fa.friends.size() == 1 && fa.friends[0].account_id == u64_str(B));
+    fa = run_friends_session(url, "SHost", ida, {FriendsAction::Request, "ZZZZ-ZZZZ"}, Dialect::Saulob);
+    CHECK(fa.ok && !fa.action_ok);
+    fb = run_friends_session(url, "SGuest", idb, {FriendsAction::Remove, u64_str(sd::effective_account(A))}, Dialect::Saulob);
+    CHECK(fb.ok && fb.action_ok && fb.friends.empty());
+    setenv("DCP_STUN", "0", 1);
+    OnlineCheck oc = run_online_check(url, "SHost", false, 40050, Dialect::Saulob, ida);
+    CHECK(oc.lobby_ok && !oc.your_ip.empty() && oc.relay_supported && !oc.clean_online_required);
+    Identity none;
+    CHECK(!run_online_check(url, "SHost", false, 40050, Dialect::Saulob, none).lobby_ok);
+
+    lc.set_binary_handler(nullptr);  // the handler points at this frame's locals
+    lc.shut_down();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+}
+
 int main() {
+    if (const char* su = std::getenv("DCP_SAULOB_TEST_URL"); su && *su) {
+        test_saulob(su);
+        std::printf(g_fail ? "test_lobby (shared lobby): %d failure(s)\n" : "test_lobby (shared lobby): all passed\n", g_fail);
+        if (g_fail) return 1;
+    } else {
+        std::printf("test_lobby: shared lobby walk skipped (DCP_SAULOB_TEST_URL not set)\n");
+    }
     const char* ext_url = std::getenv("DCP_LOBBY_TEST_URL");
     std::unique_ptr<LobbyServer> srv;
     std::atomic<bool> stop{false};

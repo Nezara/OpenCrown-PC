@@ -1,0 +1,19 @@
+OpenCrown is free software, licensed under the GNU General Public License version 2 or (at your option) any later
+version (GPL-2.0-or-later); the licence text is LICENSE in the source repository. Source code:
+https://github.com/Nezara/OpenCrown-PC
+
+OpenCrown Mobile includes the following third-party software. The full license text of each one follows this list.
+
+- SDL 3.4.18 (zlib license), shipped as libSDL3.so, including its HIDAPI code (BSD-style license) - https://libsdl.org
+- Dynarmic (0BSD), the ARM recompiler - https://github.com/Vita3K/dynarmic - with the libraries it builds in:
+  fmt (MIT), mcl (MIT), oaknut (MIT) and robin-map (MIT)
+- Boost 1.86.0 (Boost Software License 1.0), header-only parts - https://www.boost.org
+- FreeType 2.13.3 (used under its GNU GPL v2 or later option; it is also offered under the FreeType License) - portions of this software are copyright (C) The FreeType Project
+  (https://freetype.org). All rights reserved.
+- Mbed TLS 3.6.2 (used under its GNU GPL v2 or later option; it is also offered under the Apache License 2.0) - https://www.trustedfirmware.org/projects/mbed-tls/
+- miniupnpc 2.2.8 (BSD 3-Clause) - Copyright (c) Thomas Bernard - https://miniupnp.tuxfamily.org
+- AMD FidelityFX Super Resolution 1 (MIT), compiled into the upscaling shaders - Copyright (c) 2021 Advanced Micro
+  Devices, Inc. - https://github.com/GPUOpen-Effects/FidelityFX-FSR
+- The LLVM C++ runtime (libc++) of the Android NDK is linked under the Apache License 2.0 with LLVM Exceptions.
+
+No game files are included. You need your own dump of the game.

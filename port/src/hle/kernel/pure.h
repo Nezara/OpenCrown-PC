@@ -31,12 +31,15 @@ bool savedata_name_match(const char* pattern, const std::string& name);
 // Headless input script: lines "frame buttons" (buttons = hex/decimal ScePadData mask or names joined by '+' / '|',
 // e.g. "120 CROSS", "130 0", "200 OPTIONS+UP"); '#' starts a comment. A line's state holds until the next line.
 // Names LS_LEFT/LS_RIGHT/LS_UP/LS_DOWN set the script-only bits below (left stick at an edge).
+// Optional third token "@x,y": one finger on the touchpad at raw (x 0..1919, y 0..942) while the line holds
+// (e.g. "4800 0 @960,470", "4810 TOUCHPAD @1200,470"); without it no finger.
 constexpr uint32_t kScriptStickLeft = 0x10000000, kScriptStickRight = 0x20000000, kScriptStickUp = 0x40000000,
                    kScriptStickDown = 0x80000000, kScriptStickMask = 0xf0000000;
-struct InputEvent { uint64_t frame; uint32_t buttons; };
+struct InputEvent { uint64_t frame; uint32_t buttons; int32_t tx = -1, ty = -1; };
 // Returns false (and the 1-based line number in *bad_line) on a malformed line. Events are sorted by frame.
 bool parse_input_script(const std::string& text, std::vector<InputEvent>* out, int* bad_line);
 uint32_t script_buttons_at(const std::vector<InputEvent>& ev, uint64_t frame);
+const InputEvent* script_event_at(const std::vector<InputEvent>& ev, uint64_t frame);  // null before the first line
 
 // Bump allocator for the direct-memory offset space: first `align`-aligned run of `len` in [start, end) at or after
 // `*cursor`. Returns the offset or -1; advances *cursor.

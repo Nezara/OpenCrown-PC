@@ -1,8 +1,12 @@
+OpenCrown is free software, licensed under the GNU General Public License version 2 or (at your option) any later
+version (GPL-2.0-or-later); the licence text is LICENSE in the source repository. Source code:
+https://github.com/Nezara/OpenCrown-PC
+
 OpenCrownPC includes the following third-party software. Full license texts are in the licenses folder next to this
 file.
 
 - SDL 3.4.18 (zlib license), shipped as SDL3.dll, including its HIDAPI code (BSD-style license) - https://libsdl.org
-- FreeType 2.13.3 (FreeType License, FTL) - portions of this software are copyright (C) The FreeType Project
+- FreeType 2.13.3 (used under its GNU GPL v2 or later option; it is also offered under the FreeType License) - portions of this software are copyright (C) The FreeType Project
   (https://freetype.org). All rights reserved.
 - miniupnpc 2.2.8 (BSD 3-Clause) - Copyright (c) Thomas Bernard - https://miniupnp.tuxfamily.org
 - Dear ImGui 1.91.9b (MIT) - Copyright (c) Omar Cornut - https://github.com/ocornut/imgui

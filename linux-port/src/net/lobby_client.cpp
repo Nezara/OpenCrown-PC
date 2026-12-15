@@ -30,13 +30,22 @@ constexpr auto kProbeTimeout = std::chrono::seconds(5);  // check_link(): the pi
 // (create / join / leave / chat, hello / resume / endpoint, which the owner re-sends itself) still fail on a drop.
 bool resendable(const std::string& op) {
     return op == "set_room_internal" || op == "set_room_external" || op == "search" || op == "set_user_info" ||
-           op == "worlds" || op == "friend_list" || op == "set_presence";
+           op == "worlds" || op == "friend_list" || op == "set_presence" ||
+           // the same requests under the shared server's names (saulob dialect; set_user_info is never sent there)
+           op == "room.set_internal" || op == "room.set_external" || op == "room.search" || op == "friends.list" ||
+           op == "presence.set";
 }
 }  // namespace
 
 struct LobbyClient::Impl {
     std::string url;
+    Dialect dialect = Dialect::OpenCrown;
     std::mutex mu;
+    std::deque<std::string> bin_out;       // saulob: binary frames waiting for the socket
+    Clock::time_point hold_until{};        // non-urgent requests wait until then (hold_traffic)
+    std::atomic<bool> quit{false};         // shut_down()
+    std::mutex hmu;                        // guards on_binary
+    std::function<void(const uint8_t*, size_t)> on_binary;
     struct Item {
         std::string text;      // encoded JSON
         uint32_t rid = 0;      // 0 = no response expected
@@ -86,19 +95,25 @@ struct LobbyClient::Impl {
         auto last_ping = Clock::now(), last_rx = last_ping;
         Clock::time_point probe_from{};  // check_link(): when its ping went out (epoch = none pending)
         probe = false;                   // a fresh socket needs no check
+        const bool saulob = dialect == Dialect::Saulob;
+        // Keepalive: a WebSocket ping (ours), or the text frame "ping" the shared server's runtime answers with "pong".
+        auto ping_frame = [saulob] { return saulob ? ws::encode_frame(ws::kText, "ping", true) : ws::encode_frame(ws::kPing, "", true); };
         for (;;) {
             if (stop) return "stopping";
+            if (quit) return "closed by the client";
             bool stuck = false;
             {  // flush queued requests (urgent first; the rest only when not paused)
                 std::deque<Item> o;
+                std::deque<std::string> bins;
                 {
                     std::lock_guard<std::mutex> lk(mu);
                     o.swap(urgent);
-                    if (!paused) {
+                    const auto t = Clock::now();
+                    if (!paused && t >= hold_until) {
                         for (auto& i : out) o.push_back(std::move(i));
                         out.clear();
                     }
-                    const auto t = Clock::now();
+                    if (!paused) bins.swap(bin_out);
                     for (const Item& i : o)
                         if (i.rid) inflight.push_back(i), inflight.back().at = t;
                     stuck = !inflight.empty() && t - inflight.front().at > kAnswerTimeout;
@@ -107,12 +122,13 @@ struct LobbyClient::Impl {
                     std::string f = ws::encode_frame(ws::kText, i.text, true);
                     if (!s.send_all(f)) return "send failed";
                 }
+                for (auto& b : bins)
+                    if (!s.send_all(ws::encode_frame(ws::kBinary, b, true))) return "send failed";
             }
             if (stuck) return "a request got no answer for 10 s";
             auto now = Clock::now();
             if (probe.exchange(false) && probe_from == Clock::time_point{}) {
-                std::string f = ws::encode_frame(ws::kPing, "", true);
-                s.send_all(f);
+                s.send_all(ping_frame());
                 probe_from = last_ping = now;
             }
             if (probe_from != Clock::time_point{}) {
@@ -120,8 +136,7 @@ struct LobbyClient::Impl {
                 else if (now - probe_from > kProbeTimeout) return "no answer after the app came back";
             }
             if (now - last_ping > std::chrono::seconds(20)) {
-                std::string f = ws::encode_frame(ws::kPing, "", true);
-                s.send_all(f);
+                s.send_all(ping_frame());
                 last_ping = now;
             }
             if (now - last_rx > kSilence) return "no answer for 30 s";
@@ -145,14 +160,33 @@ struct LobbyClient::Impl {
                     else
                         std::snprintf(why, sizeof why, "close");
                     return why;
+                } else if (op == ws::kBinary && saulob) {  // relay 'DR' frame (net/dn_peers.h)
+                    std::function<void(const uint8_t*, size_t)> fn;
+                    {
+                        std::lock_guard<std::mutex> lk(hmu);
+                        fn = on_binary;
+                    }
+                    if (fn) fn(reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
                 } else if (op == ws::kText) {
+                    if (saulob && payload == "pong") continue;  // keepalive answer: only resets the silence timer
                     Json j;
                     if (!Json::parse(payload, &j) || !j.is_object()) {
                         std::fprintf(stderr, "LOBBY bad message: %.200s\n", payload.c_str());
                         continue;
                     }
                     LobbyMessage m;
-                    if (j.has("rid")) {
+                    if (saulob && j.has("re")) {  // {re: seq, code: "ok" | "<error>"}
+                        if (!j.get("re").is_number()) {  // the server could not read our envelope
+                            std::fprintf(stderr, "LOBBY unmatched reply: %.200s\n", payload.c_str());
+                            continue;
+                        }
+                        m.kind = LobbyMessage::Response;
+                        m.rid = uint32_t(j.get("re").as_int());
+                        m.err = saulob::map_error(j.get("code").as_string());
+                    } else if (saulob) {
+                        m.kind = LobbyMessage::Event;
+                        m.ev = j.get("ev").as_string();
+                    } else if (j.has("rid")) {
                         m.kind = LobbyMessage::Response;
                         m.rid = uint32_t(j.get("rid").as_int());
                         m.err = int32_t(j.get("err").as_int(0));
@@ -211,7 +245,11 @@ struct LobbyClient::Impl {
             up = false;
             std::fprintf(stderr, "LOBBY disconnected from %s (%s)\n", url.c_str(), why.c_str());
             if (stop) return;
-            if (!reconnect) return give_up();
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                bin_out.clear();  // relay frames belong to the old socket's seat
+            }
+            if (!reconnect || quit) return give_up();
             {  // unanswered requests: the resendable ones go out again first on the new socket (after hello /
                // resume), the rest fail; queued ones wait for it
                 std::lock_guard<std::mutex> lk(mu);
@@ -240,6 +278,12 @@ LobbyClient& LobbyClient::instance() {
 LobbyClient::LobbyClient() : d_(new Impl) {
     const char* e = std::getenv("DCP_LOBBY");
     d_->url = e && *e ? e : kDefaultLobbyUrl;
+    d_->dialect = lobby_dialect();
+}
+
+LobbyClient::LobbyClient(const std::string& url, Dialect d) : d_(new Impl) {
+    d_->url = url;
+    d_->dialect = d;
 }
 
 LobbyClient::~LobbyClient() {
@@ -247,11 +291,42 @@ LobbyClient::~LobbyClient() {
     if (d_->th.joinable()) d_->th.detach();  // process exit; never block on the socket
 }
 
+Dialect LobbyClient::dialect() const { return d_->dialect; }
+
+void LobbyClient::set_binary_handler(std::function<void(const uint8_t*, size_t)> fn) {
+    std::lock_guard<std::mutex> lk(d_->hmu);
+    d_->on_binary = std::move(fn);
+}
+
+bool LobbyClient::send_binary(const uint8_t* p, size_t n) {
+    if (d_->dialect != Dialect::Saulob || !p || !n) return false;
+    std::lock_guard<std::mutex> lk(d_->mu);
+    if (!d_->up || d_->paused || d_->dead || d_->bin_out.size() >= kBinaryQueue) return false;
+    d_->bin_out.emplace_back(reinterpret_cast<const char*>(p), n);
+    return true;
+}
+
+void LobbyClient::hold_traffic(int ms) {
+    std::lock_guard<std::mutex> lk(d_->mu);
+    auto t = Clock::now() + std::chrono::milliseconds(ms);
+    if (t > d_->hold_until) d_->hold_until = t;
+}
+
+void LobbyClient::shut_down() {
+    d_->quit = true;
+    std::lock_guard<std::mutex> lk(d_->mu);
+    if (!d_->started) {  // never connected: nothing to close, just refuse from now on
+        d_->dead = true;
+        d_->fail_pending_locked();
+        d_->push_locked(LobbyMessage::Down);
+    }
+}
+
 uint32_t LobbyClient::request(const std::string& op, Json body, bool urgent) {
     std::lock_guard<std::mutex> lk(d_->mu);
     uint32_t rid = d_->next_rid++;
     body["op"] = op;
-    body["rid"] = int64_t(rid);
+    body[d_->dialect == Dialect::Saulob ? "seq" : "rid"] = int64_t(rid);
     if (d_->dead) {  // gave up (or never reached the lobby): report the failure as the response
         LobbyMessage m;
         m.kind = LobbyMessage::Response, m.rid = rid, m.err = kErrLobbyDown;

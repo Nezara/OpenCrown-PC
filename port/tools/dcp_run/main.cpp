@@ -20,14 +20,23 @@
 #include "hle/net_trace.h"
 #include "hle/own_camera.h"
 #include "hle/confirm_button.h"
+#include "hle/helmet_off.h"
+#include "hle/custom_colours.h"
+#include "hle/camp_bots.h"
+#include "hle/weapon_transmog.h"
 #include "hle/skip_offers.h"
 #include "loader/cpu_compat.h"
 #include "loader/elf.h"
 #include "loader/hle.h"
 #include "render/capture.h"
+#include "render/element_swap.h"
+#include "render/sprite_sheet.h"
 #ifdef DCP_HAVE_RENDER
 #include "../common/input_defaults.h"
 #include "render_loop.h"
+#ifdef DCP_DEV_CAPTURE
+#include "dev_camp.h"
+#endif
 #include "sdl_audio.h"
 #include "sdl_input.h"
 #endif
@@ -71,7 +80,7 @@ void print_addr(const char* what, uint64_t a) {
     else std::fprintf(stderr, "%s host 0x%llx", what, (unsigned long long)a);
 }
 
-// Probes (DCP_PROBE=258e0,53c9b0*,...: hex eboot vaddrs, i.e. q.py addresses): an int3 on the first byte. A hit
+// Probes (DCP_PROBE=258e0,53c9b0*,...: hex eboot-relative vaddrs): an int3 on the first byte. A hit
 // logs the address, the frame clock, rdi/rsi (as a string when they point at text) and the caller. Plain entries fire
 // once; entries ending in '*' log every hit (re-armed after a single step; hits on other threads in that window are
 // missed). Debug aid only.
@@ -238,7 +247,10 @@ int main(int argc, char** argv) {
                              "  DCP_RENDERER when the argument is absent); gpu = SDL GPU or fail; gl = OpenGL 3.3\n"
                              "  --fullscreen: borderless desktop fullscreen (implies --window); --size: window size (1280x720)\n"
                              "  --4k: PS4 Pro mode, the game renders at 3840x2160\n"
-                             "  --vsync, --fsr, --sharpen S, --scale S|window: display options (launcher Settings)\n"
+                             "  --vsync: vsync presents; on a ~60 Hz display the game's frame clock follows the display\n"
+                             "  --fsr: FSR 1 upscale (SDL GPU) when the window is larger than the picture; --sharpen S:\n"
+                             "  FSR 1 RCAS sharpening at any size (SDL GPU), S in stops: 0 = sharpest, each +1 halves it\n"
+                             "  --scale: render at S x the game's resolution (0.25..4), or 'window' = the window's size\n"
                              "  --shot writes the frame at vblank --frames N and exits; --shots several (vblank=path)\n"
                              "  user dir (input.ini, saves/): %%USERPROFILE%%/Documents/Dragons Crown Pro (DCP_USER_DIR\n"
                              "  overrides; DCP_SAVE_ROOT overrides the saves folder alone)\n");
@@ -337,6 +349,16 @@ int main(int argc, char** argv) {
         }
         dcp::hle::Config cfg;
         cfg.app0 = dir;
+        dcp::render::element_swap_init(dir);
+        {  // Custom Sprite sheets: <folder of this exe>/CustomSprite/<Class>/
+            wchar_t wb[MAX_PATH * 4];
+            const DWORD wn = GetModuleFileNameW(nullptr, wb, DWORD(std::size(wb)));
+            std::wstring w(wb, wn);
+            w = w.substr(0, w.find_last_of(L"\\/"));
+            std::string root(size_t(WideCharToMultiByte(CP_UTF8, 0, w.c_str(), int(w.size()), nullptr, 0, nullptr, nullptr)), ' ');
+            WideCharToMultiByte(CP_UTF8, 0, w.c_str(), int(w.size()), root.data(), int(root.size()), nullptr, nullptr);
+            dcp::render::sprite_sheet_init(dir, root);
+        }
         cfg.proc_param = eb->info.proc_param ? reinterpret_cast<uint64_t>(eb->img.base) + eb->info.proc_param : 0;
         cfg.eboot_base = reinterpret_cast<uint64_t>(eb->img.base);
         cfg.on_exit = &on_exit;
@@ -392,7 +414,24 @@ int main(int argc, char** argv) {
         dcp::skip_offers::install(eb->img.base);  // story / tutorial skip questions for every new hero (skip_offers.h)
         dcp::confirm_button::install(eb->img.base);  // DCP_CONFIRM=circle: Japanese button layout (confirm_button.h)
         dcp::net_trace::install(eb->img.base);    // $DCP_NET_TRACE only: online session trace (net_trace.h)
-        dcp::own_camera::install(eb->img.base);   // separate cameras online
+        dcp::own_camera::install(eb->img.base);   // separate cameras online; DCP_OWN_CAMERA=0 off when hosting (own_camera.h)
+        dcp::helmet_off::install(eb->img.base);   // experimental: DCP_HELMET_OFF=1 Fighter without helmet (helmet_off.h)
+        {
+            dcp::custom_colours::Looks looks;
+            looks.key = &dcp::render::element_swap_plan_key;
+            looks.prepare = &dcp::render::element_swap_prepare;
+            looks.ready = &dcp::render::element_swap_ready;
+            looks.sprite_prepare = &dcp::render::sprite_sheet_prepare;
+            looks.sprite_state = &dcp::render::sprite_sheet_state;
+            dcp::custom_colours::install(eb->img.base, &dcp::render::element_swap_set_custom, looks);  // experimental: Customize (custom_colours.h)
+        }
+        dcp::weapon_transmog::install(eb->img.base);  // experimental: weapon looks, after Customize (weapon_transmog.h)
+#if defined(DCP_DEV_CAPTURE) && defined(DCP_HAVE_RENDER)
+        dcp::dev_camp::install(eb->img.base);  // dev builds only: F8 in town starts a camp round (dev_camp.h)
+        dcp::camp_bots::install(eb->img.base, &dcp::dev_camp::frame);
+#else
+        dcp::camp_bots::install(eb->img.base);  // NPC allies cook in the camp; DCP_BOT_COOK=0 off (camp_bots.h)
+#endif
 #ifndef DCP_HAVE_RENDER
         if (render) throw std::runtime_error("--render needs a build with SDL3 (DCP_SDL3_DIR)");
 #else
@@ -408,6 +447,8 @@ int main(int argc, char** argv) {
         if (render && window && input_path.empty()) input = install_sdl_input(input_dir);
         if (input) dcp::hle::ime_set_host(true);  // the render loop draws the name-entry box (ime_box.h)
 #endif
+        // Last of the code patches (a site whose bytes another patch changed is skipped): MOVBE / BMI1 / LZCNT on CPUs
+        // without them (cpu_compat.h; bug report 33)
         cpu_compat::install(eb->img.base, cpu_compat::kEboot, cpu);
         if (libc) cpu_compat::install(libc->img.base, cpu_compat::kLibc, cpu);
         // Own thread so the game gets a large stack (PS4 main thread: guess 8 MiB; 16 MiB here), fully committed: game

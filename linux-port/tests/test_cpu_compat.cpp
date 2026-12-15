@@ -1,4 +1,7 @@
-// cpu_compat tests.
+// cpu_compat (older CPUs without MOVBE / BMI1 / LZCNT): every site in the table is encoded back to its original
+// instruction here (independently of the emitter; the table's CRC confirms the bytes for sites without stolen bytes),
+// then the original runs natively and the replacement runs in its place from the same random registers, flags and
+// memory; registers, the flags the instruction defines and memory must match. Needs a CPU with the three features.
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -22,9 +25,10 @@ uint8_t* exec_mem(size_t n) {
     return static_cast<uint8_t*>(mmap(nullptr, n, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
 }
 
+// ---- the original instruction (assembler-style minimal displacement) ----
 struct Enc {
     std::vector<uint8_t> b;
-    void modrm(int reg, const Site& s) {
+    void modrm(int reg, const Site& s) {  // rm = register s.rm or memory
         if (s.rm != kMem) { b.push_back(uint8_t(0xc0 | (reg & 7) << 3 | (s.rm & 7))); return; }
         const bool idx = s.index != kNoReg;
         const uint8_t ss = s.scale == 8 ? 3 : s.scale == 4 ? 2 : s.scale == 2 ? 1 : 0;
@@ -46,7 +50,7 @@ struct Enc {
         uint8_t r = uint8_t(0x40 | w << 3 | (reg >> 3 & 1) << 2 | (rx(s) >> 3 & 1) << 1 | (rb(s) >> 3 & 1));
         if (r != 0x40) b.push_back(r);
     }
-    void vex(int reg, int vvvv, int op, const Site& s) {
+    void vex(int reg, int vvvv, int op, const Site& s) {  // VEX.LZ.0F38.W op
         b.push_back(0xc4);
         b.push_back(uint8_t((~reg >> 3 & 1) << 7 | (~rx(s) >> 3 & 1) << 6 | (~rb(s) >> 3 & 1) << 5 | 2));
         b.push_back(uint8_t((s.size == 8 ? 0x80 : 0) | (~vvvv & 15) << 3));
@@ -82,6 +86,7 @@ std::vector<uint8_t> original(const Site& s) {
     return e.b;
 }
 
+// ---- native runner: SysV call run(ctx); loads every register (rsp too) and the flags, runs the code, stores all ----
 struct Ctx {
     uint64_t in[16], in_flags, out[16], out_flags, host_rsp;
 };
@@ -93,22 +98,22 @@ struct Runner {
         uint8_t* p = code;
         auto b = [&](std::initializer_list<uint8_t> v) { for (uint8_t x : v) *p++ = x; };
         auto d32 = [&](int32_t v) { std::memcpy(p, &v, 4), p += 4; };
-        b({0x53, 0x55, 0x57, 0x56, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57});
-        b({0x48, 0x89, 0xa7}), d32(kHost);
-        b({0x49, 0x89, 0xff});
-        b({0x41, 0xff, 0xb7}), d32(kInFlags), b({0x9d});
+        b({0x53, 0x55, 0x57, 0x56, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57});  // push rbx..r15
+        b({0x48, 0x89, 0xa7}), d32(kHost);                                             // mov [rdi+host], rsp
+        b({0x49, 0x89, 0xff});                                                         // mov r15, rdi
+        b({0x41, 0xff, 0xb7}), d32(kInFlags), b({0x9d});                                // push [r15+flags]; popfq
         for (int r = 0; r < 15; ++r)
             b({uint8_t(0x49 | (r >= 8 ? 4 : 0)), 0x8b, uint8_t(0x87 | (r & 7) << 3)}), d32(kIn + 8 * r);
-        b({0x4d, 0x8b, 0xbf}), d32(kIn + 8 * 15);
+        b({0x4d, 0x8b, 0xbf}), d32(kIn + 8 * 15);                                      // mov r15, [r15+in15]
         std::memcpy(p, body, n), p += n;
-        b({0x41, 0x57, 0x49, 0xbf});
+        b({0x41, 0x57, 0x49, 0xbf});                                                   // push r15; mov r15, ctx
         uint64_t cp = reinterpret_cast<uint64_t>(c);
         std::memcpy(p, &cp, 8), p += 8;
-        b({0x41, 0x8f, 0x87}), d32(kOut + 8 * 15);
-        b({0x9c, 0x41, 0x8f, 0x87}), d32(kOutFlags);
+        b({0x41, 0x8f, 0x87}), d32(kOut + 8 * 15);                                     // pop [r15+out15]
+        b({0x9c, 0x41, 0x8f, 0x87}), d32(kOutFlags);                                   // pushfq; pop [r15+flags]
         for (int r = 0; r < 15; ++r)
             b({uint8_t(0x49 | (r >= 8 ? 4 : 0)), 0x89, uint8_t(0x87 | (r & 7) << 3)}), d32(kOut + 8 * r);
-        b({0x49, 0x8b, 0xa7}), d32(kHost);
+        b({0x49, 0x8b, 0xa7}), d32(kHost);                                             // mov rsp, [r15+host]
         b({0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5e, 0x5f, 0x5d, 0x5b, 0xc3});
         reinterpret_cast<void (*)(Ctx*)>(code)(c);
     }
@@ -122,12 +127,13 @@ uint64_t defined_flags(uint8_t kind) {
     case kBextr: return CF | ZF | OF;
     case kLzcnt:
     case kTzcnt: return CF | ZF;
-    default: return CF | PF | AF | ZF | SF | OF;
+    default: return CF | PF | AF | ZF | SF | OF;  // movbe leaves them all
     }
 }
 
 constexpr size_t kBuf = 0x10000;
 
+// Returns false (and prints) on a mismatch; skipped = operand shapes the harness cannot place in its buffers.
 bool compare(const Site& s, Runner& run, std::mt19937_64& rng, int trials, bool* skipped) {
     static uint8_t* data = exec_mem(4 * kBuf);
     uint8_t *data2 = data + kBuf, *stack = data + 2 * kBuf, *stack2 = data + 3 * kBuf;
@@ -171,8 +177,10 @@ bool compare(const Site& s, Runner& run, std::mt19937_64& rng, int trials, bool*
         std::memcpy(data2, data, kBuf), std::memcpy(stack2, stack, kBuf);
         b = a;
         run.run(&a, orig.data(), orig.size());
-        std::swap_ranges(data, data + kBuf, data2), std::swap_ranges(stack, stack + kBuf, stack2);
+        std::swap_ranges(data, data + kBuf, data2), std::swap_ranges(stack, stack + kBuf, stack2);  // fresh copy in place
         run.run(&b, emu, n);
+        // a's memory is now in data2 / stack2; compare the stack from rsp-128 up (the replacement saves below that),
+        // without rsp-16..rsp, where the runner's own push r15 / pushfq (undefined flags too) land
         const size_t top = kBuf / 2;
         bool ok = std::memcmp(data, data2, kBuf) == 0 &&
                   std::memcmp(stack + top - 128, stack2 + top - 128, 112) == 0 &&
@@ -193,19 +201,19 @@ bool compare(const Site& s, Runner& run, std::mt19937_64& rng, int trials, bool*
     return true;
 }
 
-void test_known_encodings() {
+void test_known_encodings() {  // operand decoding of the generator + this encoder, against capstone's bytes
     struct K { Site s; const char* hex; };
     const K ks[] = {
-        {{0, kMovbeStore, 8, 5, 5, kNoReg, 2, kMem, 1, kNoReg, 1, 0, 0, 0}, "480f38f111"},
-        {{0, kMovbeStore, 2, 6, 6, kNoReg, 0, kMem, 7, kNoReg, 1, 0x12, 0, 0}, "660f38f14712"},
-        {{1, kMovbeStore, 2, 7, 7, kNoReg, 3, kMem, 14, kNoReg, 1, 0x24, 0, 0}, "66410f38f15e24"},
-        {{0, kBextr, 4, 6, 6, 1, 0, kMem, 7, kNoReg, 1, 0x40, 0, 0}, "c4e278f74f40"},
-        {{0, kBextr, 4, 5, 5, 12, 0, 1, kNoReg, kNoReg, 0, 0, 0, 0}, "c46278f7e1"},
-        {{0, kAndn, 4, 5, 5, 0, 12, 0, kNoReg, kNoReg, 0, 0, 0, 0}, "c4e218f2c0"},
-        {{1, kAndn, 4, 6, 6, 0, 6, kMem, 7, kNoReg, 1, 0x18, 0, 0}, "c4e248f24718"},
-        {{1, kBlsi, 4, 5, 5, 2, kNoReg, 8, kNoReg, kNoReg, 0, 0, 0, 0}, "c4c268f3d8"},
-        {{0, kLzcnt, 4, 5, 5, 10, kNoReg, 6, kNoReg, kNoReg, 0, 0, 0, 0}, "f3440fbdd6"},
-        {{1, kTzcnt, 8, 5, 5, 1, kNoReg, 2, kNoReg, kNoReg, 0, 0, 0, 0}, "f3480fbcca"},
+        {{0, kMovbeStore, 8, 5, 5, kNoReg, 2, kMem, 1, kNoReg, 1, 0, 0, 0}, "480f38f111"},          // movbe [rcx], rdx
+        {{0, kMovbeStore, 2, 6, 6, kNoReg, 0, kMem, 7, kNoReg, 1, 0x12, 0, 0}, "660f38f14712"},    // movbe word [rdi+0x12], ax
+        {{1, kMovbeStore, 2, 7, 7, kNoReg, 3, kMem, 14, kNoReg, 1, 0x24, 0, 0}, "66410f38f15e24"}, // movbe word [r14+0x24], bx
+        {{0, kBextr, 4, 6, 6, 1, 0, kMem, 7, kNoReg, 1, 0x40, 0, 0}, "c4e278f74f40"},              // bextr ecx, [rdi+0x40], eax
+        {{0, kBextr, 4, 5, 5, 12, 0, 1, kNoReg, kNoReg, 0, 0, 0, 0}, "c46278f7e1"},               // bextr r12d, ecx, eax
+        {{0, kAndn, 4, 5, 5, 0, 12, 0, kNoReg, kNoReg, 0, 0, 0, 0}, "c4e218f2c0"},                // andn eax, r12d, eax
+        {{1, kAndn, 4, 6, 6, 0, 6, kMem, 7, kNoReg, 1, 0x18, 0, 0}, "c4e248f24718"},              // andn eax, esi, [rdi+0x18]
+        {{1, kBlsi, 4, 5, 5, 2, kNoReg, 8, kNoReg, kNoReg, 0, 0, 0, 0}, "c4c268f3d8"},            // blsi edx, r8d
+        {{0, kLzcnt, 4, 5, 5, 10, kNoReg, 6, kNoReg, kNoReg, 0, 0, 0, 0}, "f3440fbdd6"},          // lzcnt r10d, esi
+        {{1, kTzcnt, 8, 5, 5, 1, kNoReg, 2, kNoReg, kNoReg, 0, 0, 0, 0}, "f3480fbcca"},           // tzcnt rcx, rdx
     };
     for (const K& k : ks) {
         std::string h;
@@ -216,6 +224,9 @@ void test_known_encodings() {
     }
 }
 
+// install() on a fake image (each module's sites re-encoded at their rvas; sites with stolen bytes have unknown
+// neighbours, so their CRC fails and they must be skipped): every patched site jumps to its replacement, and the
+// trampoline jumps back to the end of the stolen bytes.
 void test_install() {
     setenv("DCP_CPU_COMPAT", "all", 1);
     size_t count;
@@ -233,7 +244,7 @@ void test_install() {
                 std::memcpy(img + all[i].rva, o.data(), o.size());
                 expect += all[i].steal == all[i].len;
             }
-        CHECK(install(img, Module(mod), Cpu{}) >= expect);
+        CHECK(install(img, Module(mod), Cpu{}) >= expect);  // + the libc lzcnt pair, whose neighbour is known
         size_t checked = 0;
         for (size_t i = 0; i < count; ++i) {
             const Site& s = all[i];
@@ -256,7 +267,7 @@ void test_install() {
     unsetenv("DCP_CPU_COMPAT");
 }
 
-}
+}  // namespace
 
 int main() {
     const Cpu cpu = detect();

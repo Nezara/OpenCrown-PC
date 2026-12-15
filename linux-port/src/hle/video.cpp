@@ -1,5 +1,7 @@
 // libSceVideoOut: no display yet, but the game loop is paced. sceVideoOutWaitVblank sleeps to the next 1/60 s
 // boundary (CLOCK_MONOTONIC) and is the frame clock (vblank_count) used by the input script and --frames. Flips are counted in
+// gnm.cpp (they arrive through sceGnmSubmitAndFlipCommandBuffers). With --vsync on a ~60 Hz display it follows the
+// window's presents instead (set_display_sync), so the game's 60 frames and the display's refreshes cannot drift apart.
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -16,6 +18,8 @@ namespace {
 
 std::atomic<uint64_t> g_vblanks{0};
 int64_t g_next = 0;      // host_ns of the next vblank (main thread only)
+// Display sync (set_display_sync): timer period in ns (0 = 1/60 s), lock to presents, present count + host_ns of the
+// last one; display_vblank notifies g_present_cv.
 std::atomic<int64_t> g_period{0};
 std::atomic<bool> g_lock{false};
 std::atomic<uint64_t> g_presents{0};
@@ -63,6 +67,8 @@ DCP_SYSV int32_t sceVideoOutAddFlipEvent(void*, int32_t, void*) { return kOk; }
 DCP_SYSV int32_t sceVideoOutAddVblankEvent(void*, int32_t, void*) { return kOk; }
 DCP_SYSV int32_t sceVideoOutSetFlipRate(int32_t, int32_t) { return kOk; }
 
+// Locked to the display: wait for the next present (as real hardware waits for the next vblank), at most 1.5
+// periods. False when presents have stopped (minimised, loading without flips) or the wait timed out.
 bool wait_present(int64_t period) {
     int64_t now = int64_t(host_ns());
     if (now - g_last_present.load() > 4 * period) return false;
@@ -110,7 +116,7 @@ void set_display_sync(double hz, bool lock) {
 
 void display_vblank() {
     {
-        std::lock_guard<std::mutex> lk(g_present_mu);
+        std::lock_guard<std::mutex> lk(g_present_mu);  // no lost wake-up between the waiter's check and its wait
         g_last_present = int64_t(host_ns());
         ++g_presents;
     }

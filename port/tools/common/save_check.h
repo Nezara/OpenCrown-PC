@@ -1,5 +1,7 @@
 // Checks the save files in <save root>/SAVEDATA00 before the game starts, so an unreadable one (most often a Vita or
 // PS4 save copied off the console still encrypted) gets a message instead of a crash at the title screen.
+// Container (notes/map/input_save.md 3.2): 0x20eb18 bytes, u32 CRC-32 of [4, end) at 0, "DCSD" at 4, u32 version at 8;
+// u8 at 0x20eb15 indexes a 4-entry slot table (an out-of-range value crashes the game, eboot 0x81810).
 #pragma once
 
 #include <array>

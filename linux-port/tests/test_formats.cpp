@@ -20,6 +20,8 @@
 #include "formats/mbs.h"
 #include "formats/mcb.h"
 #include "formats/utf_table.h"
+#include "formats/png_io.h"
+#include "formats/custom_sprite.h"
 #include "../tools/common/dump_check.h"
 
 using namespace dcp::formats;
@@ -790,6 +792,154 @@ void test_cpk_state() {
     std::filesystem::remove(path);
 }
 
+// PNG built by hand (stored deflate blocks), for colour types our writer never makes.
+std::vector<uint8_t> make_png(uint32_t w, uint32_t h, int depth, int ctype, const std::vector<uint8_t>& scan,
+                              const std::vector<uint8_t>& plte, const std::vector<uint8_t>& trns) {
+    auto crc = [](const uint8_t* p, size_t n) {
+        uint32_t c = 0xffffffffu;
+        for (size_t i = 0; i < n; ++i) {
+            c ^= p[i];
+            for (int k = 0; k < 8; ++k) c = c & 1 ? 0xedb88320u ^ (c >> 1) : c >> 1;
+        }
+        return ~c;
+    };
+    std::vector<uint8_t> f{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+    auto chunk = [&](const char* t, const std::vector<uint8_t>& d) {
+        put32(f, uint32_t(d.size()));
+        std::vector<uint8_t> td(t, t + 4);
+        td.insert(td.end(), d.begin(), d.end());
+        f.insert(f.end(), td.begin(), td.end());
+        put32(f, crc(td.data(), td.size()));
+    };
+    std::vector<uint8_t> ihdr;
+    put32(ihdr, w); put32(ihdr, h);
+    ihdr.insert(ihdr.end(), {uint8_t(depth), uint8_t(ctype), 0, 0, 0});
+    chunk("IHDR", ihdr);
+    if (!plte.empty()) chunk("PLTE", plte);
+    if (!trns.empty()) chunk("tRNS", trns);
+    std::vector<uint8_t> z{0x78, 0x01, 0x01};
+    z.push_back(uint8_t(scan.size())); z.push_back(uint8_t(scan.size() >> 8));
+    z.push_back(uint8_t(~scan.size())); z.push_back(uint8_t(~scan.size() >> 8));
+    z.insert(z.end(), scan.begin(), scan.end());
+    uint32_t a = 1, b = 0;
+    for (uint8_t c : scan) { a = (a + c) % 65521; b = (b + a) % 65521; }
+    put32(z, b << 16 | a);
+    chunk("IDAT", z);
+    chunk("IEND", {});
+    return f;
+}
+
+void test_png() {
+    // palette, 2-bit, with tRNS; 3x2: rows filter 0 / filter 2 (up)
+    {
+        std::vector<uint8_t> scan{0, 0b00011000, 2, 0b01000000};  // row0: 0,1,2 ; row1: up + (1,0,0) -> 1,1,2
+        std::vector<uint8_t> plte{10, 20, 30, 40, 50, 60, 70, 80, 90};
+        Image img;
+        std::string err;
+        CHECK(png_decode(make_png(3, 2, 2, 3, scan, plte, {255, 0}), img, &err));
+        CHECK(img.w == 3 && img.h == 2);
+        if (img.rgba.size() == 24) {
+            CHECK(img.rgba[0] == 10 && img.rgba[3] == 255);
+            CHECK(img.rgba[4] == 40 && img.rgba[7] == 0);
+            CHECK(img.rgba[8] == 70 && img.rgba[11] == 255);
+            CHECK(img.rgba[12] == 40 && img.rgba[16] == 40 && img.rgba[20] == 70);
+        }
+    }
+    // grey 8-bit with tRNS, sub filter
+    {
+        std::vector<uint8_t> scan{1, 100, 5, 0};  // 100, 105, 105
+        Image img;
+        CHECK(png_decode(make_png(3, 1, 8, 0, scan, {}, {0, 105}), img));
+        CHECK(img.rgba.size() == 12 && img.rgba[0] == 100 && img.rgba[3] == 255 && img.rgba[4] == 105 && img.rgba[7] == 0);
+    }
+    // grey + alpha, RGB, 1-bit grey
+    {
+        Image img;
+        CHECK(png_decode(make_png(2, 1, 8, 4, {0, 7, 8, 9, 10}, {}, {}), img));
+        CHECK(img.rgba.size() == 8 && img.rgba[0] == 7 && img.rgba[2] == 7 && img.rgba[3] == 8 && img.rgba[7] == 10);
+        CHECK(png_decode(make_png(1, 1, 8, 2, {0, 1, 2, 3}, {}, {}), img));
+        CHECK(img.rgba.size() == 4 && img.rgba[0] == 1 && img.rgba[2] == 3 && img.rgba[3] == 255);
+        CHECK(png_decode(make_png(3, 1, 1, 0, {0, 0b10100000}, {}, {}), img));
+        CHECK(img.rgba.size() == 12 && img.rgba[0] == 255 && img.rgba[4] == 0 && img.rgba[8] == 255);
+    }
+    // interlaced: clear error
+    {
+        auto f = make_png(1, 1, 8, 2, {0, 1, 2, 3}, {}, {});
+        f[28] = 1;  // IHDR interlace byte; fix the CRC
+        uint32_t c = 0xffffffffu;
+        for (size_t i = 12; i < 29; ++i) {
+            c ^= f[i];
+            for (int k = 0; k < 8; ++k) c = c & 1 ? 0xedb88320u ^ (c >> 1) : c >> 1;
+        }
+        c = ~c;
+        for (int k = 0; k < 4; ++k) f[29 + k] = uint8_t(c >> (24 - 8 * k));
+        Image img;
+        std::string err;
+        CHECK(!png_decode(f, img, &err) && err.find("interlaced") != std::string::npos);
+    }
+    // round trip: noise + mostly transparent, odd size
+    {
+        Image a;
+        a.w = 517; a.h = 300;
+        a.rgba.assign(size_t(a.w) * a.h * 4, 0);
+        uint32_t seed = 12345;
+        for (int y = 40; y < 120; ++y)
+            for (int x = 30; x < 400; ++x) {
+                seed = seed * 1103515245u + 12345u;
+                uint8_t* p = &a.rgba[(size_t(y) * a.w + x) * 4];
+                p[0] = uint8_t(seed >> 24); p[1] = uint8_t(x); p[2] = uint8_t(y); p[3] = (seed >> 16) & 1 ? 255 : 128;
+            }
+        for (int y = 200; y < 260; ++y)
+            for (int x = 0; x < a.w; ++x) a.rgba[(size_t(y) * a.w + x) * 4 + 3] = uint8_t(x);
+        auto f = png_encode(a);
+        Image b;
+        std::string err;
+        CHECK(png_decode(f, b, &err));
+        CHECK(b.w == a.w && b.h == a.h && b.rgba == a.rgba);
+        auto path = (std::filesystem::temp_directory_path() / std::filesystem::path(u8"dcp_png_test_é.png")).u8string();
+        std::string ps(path.begin(), path.end());
+        CHECK(png_write(ps, a, &err));
+        Image c;
+        CHECK(png_read(ps, c, &err) && c.rgba == a.rgba);
+        std::filesystem::remove(std::filesystem::path(path));
+    }
+    // large, mostly transparent: compresses well
+    {
+        Image a;
+        a.w = 2048; a.h = 2048;
+        a.rgba.assign(size_t(a.w) * a.h * 4, 0);
+        for (int y = 100; y < 300; ++y)
+            for (int x = 100; x < 400; ++x) {
+                uint8_t* p = &a.rgba[(size_t(y) * a.w + x) * 4];
+                p[0] = uint8_t(x * 3); p[1] = uint8_t(y * 5); p[2] = uint8_t(x ^ y); p[3] = 255;
+            }
+        auto f = png_encode(a);
+        CHECK(f.size() < 400000);
+        Image b;
+        CHECK(png_decode(f, b) && b.rgba == a.rgba);
+    }
+}
+
+void test_custom_sprite_manifest() {
+    namespace cs = dcp::formats::custom_sprite;
+    CHECK(std::string(cs::class_folder(0)) == "Fighter" && std::string(cs::class_folder(5)) == "Wizard");
+    CHECK(!cs::class_folder(6) && !cs::class_folder(-1));
+    cs::Manifest m;
+    m.cls = "Dwarf";
+    m.base_colour = 3;
+    m.pages = {{0, 0, 4096, 4096}, {1, 4096, 2048, 1024}};
+    auto path = (std::filesystem::temp_directory_path() / "dcp_manifest_test.txt").string();
+    std::string err;
+    CHECK(cs::write_manifest(path, m, &err));
+    cs::Manifest r;
+    CHECK(cs::read_manifest(path, r, &err));
+    CHECK(r.version == 1 && r.cls == "Dwarf" && r.base_colour == 3 && r.pages.size() == 2);
+    if (r.pages.size() == 2) CHECK(r.pages[1].child == 1 && r.pages[1].y == 4096 && r.pages[1].w == 2048 && r.pages[1].h == 1024);
+    { std::FILE* f = std::fopen(path.c_str(), "wb"); std::fputs("version 2\nclass X\npage 0 0 1 1\n", f); std::fclose(f); }
+    CHECK(!cs::read_manifest(path, r, &err));
+    std::filesystem::remove(path);
+}
+
 }  // namespace
 
 int main() {
@@ -812,6 +962,8 @@ int main() {
     test_mcb();
     test_bsb();
     test_cpk_state();
+    test_png();
+    test_custom_sprite_manifest();
     std::printf(failures ? "FAILED (%d)\n" : "all tests passed\n", failures);
     return failures ? 1 : 0;
 }

@@ -23,6 +23,7 @@
   <a href="#playing-online">Online</a> ·
   <a href="#how-it-works">How it works</a> ·
   <a href="#building-from-source">Building</a> ·
+  <a href="#license">License</a> ·
   <a href="#faq">FAQ</a>
 </p>
 
@@ -52,20 +53,24 @@ Dragon's Crown Pro is a beautiful game made by a small studio. If you enjoy it h
 
 - 🖥️ **Runs natively on Windows and Linux.** No PS4 emulator; the game's code runs as a regular Windows or Linux program.
 - 🕹️ **Steam Deck ready.** One AppImage file, playable from Game Mode: the launcher works with the controller and touch screen, the right trackpad steers the fairy pointer and tapping the screen sends the fairy to that spot.
-- 🎨 **Rewritten renderer** on SDL GPU (Direct3D 12 or Vulkan on Windows, Vulkan on Linux) with an OpenGL 3.3 fallback, at 1080p or **4K** (the PS4 Pro mode).
-- 🎮 **Gamepads** (Xbox, DualShock / DualSense and others through SDL3), up to 4 local players, with rumble.
+- 🎨 **Rewritten renderer** on SDL GPU (Direct3D 12 or Vulkan on Windows, Vulkan on Linux) with an OpenGL 3.3 fallback, at 1080p or **4K** (the PS4 Pro mode). Render resolution from 720p to 4K, **VSync**, and **AMD FSR 1** upscaling and sharpening.
+- 🎮 **Gamepads** (Xbox, DualShock / DualSense and others through SDL3), up to 4 local players, with rumble (can be switched off). **Controller setup** fixes pads whose buttons come out wrong.
 - ⌨️ **Keyboard and mouse** with mouse attacks and the fairy pointer on the mouse, all rebindable.
 - 🔄 **Dynamic button prompts.** On-screen prompts switch between PlayStation buttons and your keyboard / mouse keys, following whichever you used last, and show your own bindings.
 - 💾 **PS4/PS5-compatible saves.** Save files are byte-identical to the console's, so you can bring your PS4/PS5 progress over and take it back.
 - 🌐 **Online co-op** for up to 4 players, using the game's own netcode over direct peer-to-peer connections, with friend codes and **room text chat**.
+- 🤝 **Shared server** *(new in 1.4)*. On the **Online** page, choose the shared server, where OpenCrown players and players of the DCP PC port meet, or the OpenCrown server (OpenCrown players only). Works on Windows, Linux and Android. ([details](#choosing-a-server))
 - 🎥 **Separate cameras online** *(new in 1.0.8)*. In online adventures each player's screen follows their own character, and fights hold the party together until the enemies are beaten. Works on Windows, Linux and Android. ([details](#separate-cameras))
-- 🧑‍🎨 **Customize** *(new in 1.0.10, experimental)*. Edit Character has a new colour slot to recolour parts of your character and show or hide headgear; other PC/Linux players see your look online. Windows and Linux; its source isn't public yet.
-- 🗡️ **Transmogrify** *(new in 1.2 and Mobile 1.9.4)*. A new row in Morgan's shop changes how a weapon or shield looks, for free, and can restore the original look. Windows, Linux and Android; its source isn't public yet.
+- 🧑‍🎨 **Customize** *(new in 1.0.10, experimental)*. Edit Character has a new colour slot to recolour parts of your character and show or hide headgear; other OpenCrown players see your look online. Windows, Linux and Android (Mobile 1.9.3).
+- 🗡️ **Transmogrify** *(new in 1.2 and Mobile 1.9.4)*. A new row in Morgan's shop changes how a weapon or shield looks, for free, and can restore the original look. Windows, Linux and Android.
+- 🖌️ **Custom Sprite editor** *(new in 1.3, Windows and Linux)*. Paint your own art for your class in the Custom Sprite program, then pick **Custom Sprite** in Edit Character's colours. Only you see it; other players see the default look. ([details](#custom-sprite))
+- 🍲 **Allies cook in camp** *(new in 1.4)*. Computer-controlled allies cook their own meals at the camp between stages, with a speed slider on the **Game** page. Online, the host's setting counts. Windows, Linux and Android (US version).
 - 🌍 **Fan translations and mods.** Modified game archives (for example a fan translation) are accepted.
 - 🇯🇵 **Japanese button layout** option: Circle confirms and Cross cancels in menus.
 - ⏭️ **Optional story and tutorial skip** on new characters (details [below](#what-is-changed-in-the-game)).
 - 🪟 **Launcher** for your dump, saves, controls, display, online settings and bug reports.
-- 🔄 **Built-in updates.** The launcher tells you when a new version is out, shows what changed and installs it with one click.
+- 🔄 **Built-in updates.** The launcher tells you when a new version is out, shows what changed and installs it with one click, on every platform.
+- 📖 **Open source** *(from 1.4)*. Everything, including OpenCrown Mobile, the lobby server and the research notes, is under the [GPL](#license).
 
 ## Screenshots
 
@@ -150,6 +155,8 @@ Everything is in one file: `OpenCrown-<version>-x86_64.AppImage` from [Releases]
 6. The launcher works with the controller: **D-pad / stick** to move, **A** to select, **B** to go back, **L1 / R1** to switch pages, **Start** to play. On the **Game** page use **Browse** to find your dump; folders with a complete dump are marked **[dump]** (the SD card has its own button). Press **Steam + X** if you need the on-screen keyboard.
 7. In the game, **tap the touch screen** to send the fairy pointer there and interact (doors, chests); drag to move it. On a Steam Deck the controller is the main input: mouse clicks never attack. With Steam Input on, add **Touchscreen Native Support** to the shortcut's controller layout (*Action Sets → Add Always-On command → System*) so the game gets real touches.
 
+To skip the launcher window, add `--play` to the shortcut's launch options: the game starts straight away with your saved settings.
+
 On Linux, settings, saves and logs live in `~/.local/share/OpenCrown/`. Updating through the launcher replaces the AppImage in place, so your Steam shortcut keeps working (the file name keeps its old version number; that's expected).
 
 ### macOS (Apple Silicon)
@@ -182,6 +189,12 @@ There is a community Mac port by **Alountk**: **[OpenCrown for Mac](https://gith
 
 **On-screen controls** *(new in 0.1.6)*. On the **Controls** page you can set their **opacity** and **size**, and choose a **floating stick** that centres where your thumb lands. **Edit touch layout** lets you drag and resize each group of buttons (you can also open the editor in game by holding **Select + Start** on the touch controls for 2 seconds). **Reset touch layout** puts everything back. In town, tapping the screen opens the Town Map: that's how the Vita version works. Online play (the **Online** page) uses the same lobby as OpenCrown PC and starts at the stables in town.
 
+**Display.** The **Settings** page has the upscaling choice: **Off**, **Sharpen only** (light on the GPU) or **AMD FSR 1** upscaling with sharpening (needs a strong GPU).
+
+**Orchestral soundtrack** *(Patcher)*. If you also own Dragon's Crown Pro on PS4/PS5, copy `DRACRO.CPK` from that dump into `Internal storage/OpenCrown/dump/Pro/` and build the patch under **Settings → Patcher**: the game then plays the PS4/PS5 orchestral soundtrack. Narration and sound effects stay as they are. Once the patch is built, the copied file can be deleted.
+
+**Updates.** The **Update** page checks for new versions and installs them (Android asks you to confirm once).
+
 Saves, settings and `log.txt` live in `Internal storage/OpenCrown/`.
 
 ## The launcher
@@ -190,15 +203,15 @@ The launcher is a small window with a sidebar. Once your dump is set, it uses th
 
 | Page | What it does |
 |---|---|
-| **Game** | Choose and check your dump folder, then press **Play**. The game starts in its own window; the launcher writes everything it prints to `logs\last_run.log`. |
-| **Controls** | Rebind every keyboard and mouse action and adjust the fairy pointer speed (saved to `input.ini`, which you can also edit by hand; delete it to restore the defaults). Also the **Japanese button layout** option: Circle confirms, Cross cancels in menus. |
-| **Display** | Windowed or borderless fullscreen, window size, **4K rendering** (PS4 Pro mode), and the game **language** (English, French, Spanish, German, Italian, from the game's own files). |
-| **Online** | Your online name, your **friend code**, adding friends by code, incoming and outgoing friend requests, UPnP, room text chat, **Separate cameras when I host**, a connection test and the lobby server address. |
+| **Game** | Choose and check your dump folder, then press **Play**. The game starts in its own window; the launcher writes everything it prints to `logs\last_run.log`. If your save can't be read (for example an encrypted console save), it tells you before the game starts and can move it aside. Also **Allies cook in camp** and the **Ally cooking speed**. |
+| **Controls** | Rebind every keyboard and mouse action and adjust the fairy pointer speed (saved to `input.ini`, which you can also edit by hand; delete it to restore the defaults). Also the **Japanese button layout** option (Circle confirms, Cross cancels in menus), **controller rumble** on or off, and **Controller setup...** for pads whose buttons come out wrong. |
+| **Display** | Windowed or borderless fullscreen, window size, **4K rendering** (PS4 Pro mode), the **renderer** (Auto, SDL GPU or OpenGL), the **render resolution** (720p to 4K, or match the window), **VSync**, **AMD FSR 1** upscaling and **sharpening**, and the game **language** (English, French, Spanish, German, Italian, from the game's own files). |
+| **Online** | The **server** (shared, OpenCrown or a custom address), your online name, your **friend code**, adding friends by code, incoming and outgoing friend requests, UPnP, room text chat, **Separate cameras when I host**, a connection test and a net trace option for bug reports. |
 | **Save Folder** | Where your saves live. Point it at a folder with a `SAVEDATA00` from your PS4/PS5 to keep playing your console progress. |
 | **Report a Bug** | Sends a short note, your OS name and version, and the end of your last log, so problems can be fixed. You can **preview** exactly what is sent first. See [Privacy](#privacy). |
 | **Update** | At the bottom left. Shows whether a new version is out and what it fixes; **Download and install** updates OpenCrown in place (the download is checked against its SHA-256 first). The automatic check at start can be switched off there. |
 
-Launcher settings are stored in `launcher.ini` next to your saves and logs.
+Launcher settings are stored in `launcher.ini` next to your saves and logs. Starting the launcher with `--play` skips its window and starts the game with your saved settings (handy for Steam shortcuts).
 
 ## Controls
 
@@ -276,6 +289,16 @@ The lobby is a small open-source Cloudflare Worker that lives in [`server/lobby-
 > [!NOTE]
 > Online play unlocks at the same point in the story as on PS4/PS5. Taking the story skip on a new character gets you there right away.
 
+### Choosing a server
+
+*New in 1.4 (Windows, Linux, Android).* The **Online** page has a **Server** choice:
+
+- **Shared server** (the default): OpenCrown players and players of the DCP PC port meet here. Room chat only reaches OpenCrown players, and separate cameras are off on this server.
+- **OpenCrown server**: OpenCrown players only, with separate cameras and room chat for everyone.
+- **Custom**: your own lobby server's address.
+
+Friends lists and friend codes are per server: on the shared server you get a new friend code, and your OpenCrown friends are still there when you switch back.
+
 ### Separate cameras
 
 *New in 1.0.8 (Windows, Linux) and Mobile 0.1.6.* On PS4/PS5 everyone in an online room shares one camera. With OpenCrown, **each player's screen follows their own character** in online adventures, so you can explore a little apart.
@@ -284,6 +307,10 @@ The lobby is a small open-source Cloudflare Worker that lives in [`server/lobby-
 - **The host decides.** The setting is **Separate cameras when I host** on the **Online** page (Mobile: the Online page too). It's **on by default** in this version; we'd like to hear how it plays, and it may not stay the default.
 - **Everyone needs the new version.** If anyone in the room is on an older version, the whole room uses the shared camera as before.
 - Town and local (couch) play are unchanged.
+
+## Custom Sprite
+
+*New in 1.3 (Windows and Linux).* The **Custom Sprite** editor lets you paint your own art for a class. On Windows it is `CustomSprite.exe` next to the launcher; on Linux start the AppImage with `--custom-sprite`. It needs a mouse and keyboard, so on a Steam Deck use Desktop Mode. The editor reads your class's art from your dump, lets you edit the pieces in your own paint program, and **Install custom sprite** saves the result into your OpenCrown folder. In the game, choose **Custom Sprite** in Edit Character's colours. Only you see it; other players see the default look.
 
 ## Privacy
 
@@ -328,12 +355,21 @@ That gives you `OpenCrownPC Launcher.exe`, `dcp_run.exe` and `SDL3.dll` in `port
 
 **Linux:** the Linux build lives in [`linux-port/`](linux-port) (Ubuntu 22.04 or newer: install the packages listed in [`linux-port/README.md`](linux-port/README.md), then run `./build.sh`; `sh packaging/make-appimage.sh` makes the AppImage).
 
-**Android (beta):** OpenCrown Mobile's source isn't public. The APK is on the [Releases](https://github.com/Nezara/OpenCrown-PC/releases/latest) page.
+**Android (beta):** OpenCrown Mobile's source is in [`android-port/`](android-port); see [`android-port/README.md`](android-port/README.md) for the build.
 
 The lobby server builds and tests separately with Node.js; see [`server/lobby-worker/README.md`](server/lobby-worker/README.md).
 
-> [!NOTE]
-> **Some information is restricted.** Parts of this project's earlier research and code were copied by others without proper credit, so from 1.0.8 on, new features are published without detailed notes or explanations of how they work.
+### Repository layout
+
+| Folder | What's inside |
+|---|---|
+| `port/` | OpenCrown PC for Windows: loader, PS4 system libraries, renderer, networking, the launcher, `dcp_run`, Custom Sprite, tools and tests |
+| `linux-port/` | The Linux / Steam Deck build (its own tree) |
+| `android-port/` | OpenCrown Mobile for Android (the PS Vita version) |
+| `server/lobby-worker/` | The lobby server (Cloudflare Worker, TypeScript) |
+| `notes/` | Research notes on how the game's systems work |
+| `docs/` | Images for this README |
+| `LICENSE` | The GNU GPL version 2 |
 
 ## FAQ
 
@@ -358,7 +394,7 @@ Yes. Online co-op for up to 4 players works on every platform, with friend codes
 <details>
 <summary><b>Is this the same as the "Dragon's Crown Pro Port"?</b></summary>
 
-No. OpenCrown is not affiliated with that project. It has copied content from this project without permission, and its creator has declined to collaborate.
+No. They are two separate PC ports by different people. OpenCrown 1.4 can join the shared server and play with that port's players (see [Choosing a server](#choosing-a-server)).
 </details>
 
 <details>
@@ -422,9 +458,9 @@ Yes. Modified game archives are accepted; the **Game** page shows them as *modif
 </details>
 
 <details>
-<summary><b>Why aren't there detailed notes for the new features?</b></summary>
+<summary><b>Is the source code open?</b></summary>
 
-Earlier research and code from this project were reused by others without proper credit. To protect the work, new features are published without detailed notes or explanations of how they work.
+Yes. From 1.4 the whole project is open source under the GNU GPL, version 2 or later: the Windows, Linux and Android versions, the lobby server and the research notes. See [License](#license).
 </details>
 
 <details>
@@ -450,9 +486,32 @@ The programs aren't code-signed (signing certificates cost money), and a program
 - **Vanillaware** and **Atlus** for making Dragon's Crown, a game that's still gorgeous years later.
 - **Nezara**, project lead, bug hunting, diagnosing and a lot of testing, again and again and again. 
 - **Claude** (Anthropic), coding and reverse-engineering contributor.
+- **antoshayastreb**, the Mobile system-bar fix (hidden status and navigation bars, [PR #4](https://github.com/Nezara/OpenCrown-PC/pull/4)).
 - **Shadow0116**, Chinese Asia version support contributor. Their testing and the time they donated were invaluable in getting it working.
 - The [shadPS4](https://github.com/shadps4-emu/shadPS4) project, used as a reference to compare against during early stages of development. 
-- [SDL](https://www.libsdl.org/), [Dear ImGui](https://github.com/ocornut/imgui), [FreeType](https://freetype.org/), [MiniUPnPc](https://miniupnp.tuxfamily.org/) and [Mbed TLS](https://github.com/Mbed-TLS/mbedtls), which make this possible.
+- [SDL](https://www.libsdl.org/), [Dear ImGui](https://github.com/ocornut/imgui), [FreeType](https://freetype.org/), [MiniUPnPc](https://miniupnp.tuxfamily.org/), [Mbed TLS](https://github.com/Mbed-TLS/mbedtls), [Dynarmic](https://github.com/Vita3K/dynarmic) and AMD FidelityFX FSR 1, which make this possible.
+
+## License
+
+OpenCrown is free software: you can redistribute it and/or modify it under the terms of the **GNU General Public
+License as published by the Free Software Foundation, either version 2 of the License, or (at your option) any later
+version** (`GPL-2.0-or-later`). The full text of version 2 is in [LICENSE](LICENSE).
+
+OpenCrown is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied
+warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+Copyright (C) 2026 OpenCrown contributors.
+
+The licence covers OpenCrown's own code, tools, notes and documentation in this repository. It does **not** cover
+Dragon's Crown / Dragon's Crown Pro or any of its code, art, audio or data: none of that is in this repository, and
+you need your own dump of the game (see [Your dump](#your-dump)).
+
+Third-party code keeps its own licence. In the repository itself there are only a few small pieces (AMD FidelityFX
+FSR 1 shader headers, MIT; tables derived from LibAtrac9, MIT; the vitasdk NID list, MIT). The libraries used by the
+builds (SDL 3, FreeType, MiniUPnPc, Dear ImGui, Mbed TLS, Dynarmic, Boost, Vulkan/SPIR-V headers) are downloaded at
+build time and are listed with their licences in each platform's `packaging/THIRD-PARTY-NOTICES.txt`; release
+downloads carry those notices and licence texts. FreeType and Mbed TLS are each used under their GPL-2.0-or-later
+option.
 
 ## Legal
 

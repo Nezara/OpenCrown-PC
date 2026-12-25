@@ -14,6 +14,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <deque>
 #include <map>
 #include <memory>
 #include <random>
@@ -24,6 +25,7 @@
 #include "net/identity.h"
 #include "net/json.h"
 #include "net/lobby_client.h"
+#include "net/relay.h"
 #include "net/stun.h"
 #include "net/ws.h"
 
@@ -107,7 +109,17 @@ struct Client {
     double chat_tokens = 5;  // chat bucket (4.6): 5 burst, 1/s
     int64_t chat_ms = 0;
     bool closing = false;
+    // Relay (lobby_protocol.md 4.7, net/relay.h): hello asked "relay": 1 and the lobby has it.
+    bool relay = false;
+    double relay_bytes = 0;  // byte bucket (kRelayBytesPerS, 1 s burst)
+    int64_t relay_ms = 0;
+    struct RelayCount {
+        uint64_t frames = 0, records = 0, bytes = 0, dropped = 0;  // frames = incoming WebSocket messages (billed)
+        int64_t first_ms = 0;
+    } rin, rlog;  // since connect / since the last log line
 };
+// Relay limits the lobby hands out in the hello reply (the Worker uses the same).
+constexpr int kRelayBatchMs = 33, kRelayBytesPerS = 131072, kRelayMaxFrame = 16384;
 
 // Registered account (first verified hello). The Worker keeps the same in SQLite; the mock forgets on exit.
 struct Account {
@@ -432,6 +444,7 @@ struct LobbyServer::Impl {
         jb["member_id"] = int(a.member), jb["ip"] = a.udp_ip, jb["port"] = int(a.udp_port);
         if (!b.local_ip.empty()) ja["local_ip"] = b.local_ip, ja["local_port"] = int(b.local_port);
         if (!a.local_ip.empty()) jb["local_ip"] = a.local_ip, jb["local_port"] = int(a.local_port);
+        if (a.relay && b.relay) ja["relay"] = 1, jb["relay"] = 1;  // only to members that asked: old ones see no change
         event(a, "signal", ja);
         event(b, "signal", jb);
     }
@@ -550,6 +563,7 @@ struct LobbyServer::Impl {
             c.presence = j.get("presence").as_bool(true);
             c.udp_port = uint16_t(j.get("udp_port").as_int());
             c.udp_ip = j.get("udp_ip").as_string().empty() ? c.peer_ip : j.get("udp_ip").as_string();
+            c.relay = opt.relay && j.get("relay").as_int(0) == 1;
             Json b;
             b["server_id"] = 1;
             b["account_id"] = u64_str(c.account);
@@ -557,6 +571,12 @@ struct LobbyServer::Impl {
             b["worlds"] = worlds_json();
             b["verified"] = verified;
             if (verified) b["friend_code"] = friend_code_display(accounts[acc].code);
+            if (c.relay) {
+                Json r;
+                r["v"] = relay::kVersion, r["batch_ms"] = kRelayBatchMs, r["bytes_per_s"] = kRelayBytesPerS;
+                r["max_frame"] = kRelayMaxFrame;
+                b["relay"] = r;
+            }
             reply(c, j, b);
             if (verified && c.presence && !was_present) presence_event(acc, true);
             return;
@@ -814,7 +834,65 @@ struct LobbyServer::Impl {
         return w;
     }
 
+    // Relay frame from c: each record goes to the seat it names in c's room (relay-capable, connected), stamped with
+    // c's seat; nothing is stored. Malformed / over budget / not in a room: dropped whole.
+    void relay_in(Client& c, const std::string& f) {
+        int64_t t = now_ms();
+        if (!c.rin.first_ms) c.rin.first_ms = t;
+        if (!c.rlog.first_ms) c.rlog.first_ms = t;
+        ++c.rin.frames, ++c.rlog.frames;
+        c.rin.bytes += f.size(), c.rlog.bytes += f.size();
+        c.relay_bytes = std::min<double>(kRelayBytesPerS, c.relay_bytes + double(t - c.relay_ms) * kRelayBytesPerS / 1000.0);
+        c.relay_ms = t;
+        auto it = rooms.find(c.room);
+        const auto* p = reinterpret_cast<const uint8_t*>(f.data());
+        std::map<int, std::vector<uint8_t>> out;
+        size_t n_rec = 0;
+        bool ok = c.relay && c.room && it != rooms.end() && f.size() <= size_t(kRelayMaxFrame) &&
+                  c.relay_bytes >= double(f.size()) &&
+                  relay::parse_frame(p, f.size(), [&](uint16_t m, const uint8_t* d, size_t n) {
+                      ++n_rec;
+                      auto mt = it->second.members.find(m);
+                      if (m == c.member || mt == it->second.members.end() || !mt->second) return;
+                      Client* o = by_id(mt->second);
+                      if (!o || !o->relay || o->closing) return;
+                      auto& fr = out[o->id];
+                      if (fr.empty()) relay::begin_frame(&fr);
+                      relay::add_record(&fr, c.member, d, n);
+                  });
+        if (!ok) {
+            ++c.rin.dropped, ++c.rlog.dropped;
+            return;
+        }
+        c.relay_bytes -= double(f.size());
+        c.rin.records += n_rec, c.rlog.records += n_rec;
+        for (auto& [id, fr] : out)
+            relay_held.push_back({t + opt.relay_delay_ms, id,
+                                  ws::encode_frame(ws::kBinary, std::string(fr.begin(), fr.end()), false)});
+        relay_out();
+        if (t - c.rlog.first_ms >= 60000) relay_log(c, "last minute"), c.rlog = {};
+    }
+    struct HeldFrame { int64_t due; int to; std::string w; };
+    std::deque<HeldFrame> relay_held;  // --relay-delay
+    void relay_out() {
+        for (int64_t t = now_ms(); !relay_held.empty() && relay_held.front().due <= t; relay_held.pop_front()) {
+            const std::string& w = relay_held.front().w;
+            Client* o = by_id(relay_held.front().to);
+            if (o && !o->closing && send(o->s, w.data(), w.size(), MSG_NOSIGNAL) != ssize_t(w.size())) o->closing = true;
+        }
+    }
+    void relay_log(Client& c, const char* what) {
+        const Client::RelayCount& k = std::string(what) == "since connect" ? c.rin : c.rlog;
+        if (!k.frames) return;
+        double min = std::max(1.0, double(now_ms() - k.first_ms)) / 60000.0;
+        std::fprintf(stderr, "LOBBYD #%d %s relay %s: %llu frames (%.0f/min = %.1f requests/min billed at 20:1), "
+                             "%llu datagrams, %llu bytes, %llu dropped\n", c.id, c.name.c_str(), what,
+                     (unsigned long long)k.frames, double(k.frames) / min, double(k.frames) / min / 20.0,
+                     (unsigned long long)k.records, (unsigned long long)k.bytes, (unsigned long long)k.dropped);
+    }
+
     void drop(Client& c) {
+        relay_log(c, "since connect");
         if (c.room && c.verified && opt.grace_ms > 0) hold_seat(c);  // 1.1: the client may resume within the grace
         else if (c.room) leave_room(c, 2);
         bool was_present = c.hello && c.verified && c.presence;
@@ -855,6 +933,8 @@ struct LobbyServer::Impl {
                 send(c.s, f.data(), f.size(), MSG_NOSIGNAL);
             } else if (op == ws::kClose) {
                 c.closing = true;
+            } else if (op == ws::kBinary) {
+                relay_in(c, payload);
             } else if (op == ws::kText) {
                 log("<-", c, payload);
                 Json j;
@@ -903,7 +983,7 @@ void LobbyServer::run(const std::atomic<bool>* stop) {
         FD_SET(d.ls, &rf);
         int maxfd = d.ls;
         for (auto& [k, c] : d.clients) FD_SET(c->s, &rf), maxfd = std::max(maxfd, c->s);
-        timeval tv{0, 20000};
+        timeval tv{0, d.relay_held.empty() ? 20000 : 2000};
         int r = select(maxfd + 1, &rf, nullptr, nullptr, &tv);
         if (r < 0) break;
         if (FD_ISSET(d.ls, &rf)) {
@@ -940,6 +1020,7 @@ void LobbyServer::run(const std::atomic<bool>* stop) {
                 d.clients.erase(id);
             }
         }
+        d.relay_out();
         d.expire_seats();
     }
 }

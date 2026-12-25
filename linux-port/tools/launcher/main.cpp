@@ -69,6 +69,7 @@ extern char** environ;
 #include "../common/lobby_server.h"
 #include "../common/save_check.h"
 #include "pad_setup.h"
+#include "player_pads.h"
 #include "imgui.h"
 #include "imgui_impl_opengl3.h"
 #include "imgui_impl_sdl3.h"
@@ -256,6 +257,7 @@ void save_settings(const std::string& path, const Settings& s) {
 struct Binding {
     std::string action;
     std::string value;  // as written in input.ini ("" = unbound; may hold "a, b" from a hand-edited file)
+    bool operator==(const Binding&) const = default;
 };
 
 struct Controls {
@@ -263,6 +265,8 @@ struct Controls {
     float fairy_speed = 1.0f;
     bool touch_screen = true, deck_trackpads = true;  // "on" / "off" in input.ini
     int touch_as_mouse = 0, mouse_attacks = 0;  // "auto" / "on" / "off" in input.ini (kTriNames index)
+    dcp::padassign::Choice players[dcp::padassign::kPlayers];  // "playerN" lines, written only when one is not Auto
+    bool operator==(const Controls&) const = default;
 };
 
 const char* const kTriNames[] = {"auto", "on", "off"};
@@ -315,6 +319,10 @@ Controls load_controls(const std::string& path) {
         if (k == "touch_screen") { c.touch_screen = ini_on(v); return; }
         if (k == "deck_trackpads") { c.deck_trackpads = ini_on(v); return; }
         if (int* t = tri_field(c, k)) { *t = ini_tri(v); return; }
+        if (int slot; dcp::padassign::is_player_key(k, &slot)) {
+            c.players[slot] = dcp::padassign::parse_choice(v);
+            return;
+        }
         for (Binding& b : c.binds)
             if (b.action == k) b.value = v;
     });
@@ -349,6 +357,11 @@ bool save_controls(const std::string& path, const Controls& c) {
         }
         for (const Binding& b : c.binds)
             if (b.action == k) out << k << " =" << (b.value.empty() ? "" : " " + b.value) << "\n";
+    }
+    if (!dcp::padassign::all_auto(c.players)) {
+        out << "# Player controllers (launcher, Controls): auto | keyboard | none | pad <id> <nth> <model> <name>\n";
+        for (int i = 0; i < dcp::padassign::kPlayers; ++i)
+            out << "player" << i + 1 << " = " << dcp::padassign::format_choice(c.players[i]) << "\n";
     }
     std::ofstream o(path);
     o << out.str();
@@ -1873,7 +1886,19 @@ int main(int argc, char** argv) {
     bool open_bad_saves = false;
     int capture = -1;      // index into ctl.binds awaiting a key / mouse button
     dcp::PadSetup pad_setup;
+    dcp::PlayerPads player_pads;
     bool reset_pad_setups = false;  // "Reset to defaults" was pressed: Save also removes the controller setups
+    Controls ctl_file = ctl;        // what input.ini holds; PLAY saves the rest, like every other setting
+    auto save_ctl = [&] {
+        const bool ok = save_controls(input_path, ctl);
+        if (ok) ctl_file = ctl;
+        status = (ok ? "Saved " : "Could not write ") + input_path;
+        if (!reset_pad_setups) return;
+        const std::string pads = user + "/gamepad_mappings.txt";
+        if (SDL_GetPathInfo(pads.c_str(), nullptr) && !SDL_RemovePath(pads.c_str()))
+            status = "Could not remove " + pads;
+        reset_pad_setups = false;
+    };
     bool first = true;
     int page = 0;          // index into the page names (sidebar)
     int settings_tab = 2;     // Settings: the tab shown when the sidebar entry is clicked (2 Display, 1 Controls)
@@ -2173,6 +2198,7 @@ int main(int argc, char** argv) {
         ImGui::PopStyleColor();
         {
             const int t = page;
+            if (t != 1) player_pads.close();
             heading(font_head, in_settings(t) ? "Settings" : names[t]);
             if (in_settings(t)) {
                 if (ImGui::BeginTabBar("##settings")) {
@@ -2258,8 +2284,10 @@ int main(int argc, char** argv) {
                     if (!b.value.empty() && b.action != "fairy_tap" && b.action != "pointer_tap") users[key_of(b.value)].push_back(b.action);
                 ImGui::TextColored(kDim, "Click a binding, then press a key or mouse button. Esc cancels, "
                                          "Backspace/Delete clears.");
-                // The slider, the two checkboxes and the button row fit under the table (no page scrolling).
-                float table_h = ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing() * 4.0f;
+                // Player controllers, the slider, the two checkboxes and the button row fit under the table (no page
+                // scrolling), down to a few table rows.
+                float table_h = ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing() * 7.6f;
+                table_h = std::max(table_h, ImGui::GetFrameHeightWithSpacing() * 4.0f);
                 if (ImGui::BeginTable("##binds", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH |
                                                         ImGuiTableFlags_ScrollY, ImVec2(0, table_h))) {
                     ImGui::TableSetupScrollFreeze(0, 1);
@@ -2292,6 +2320,13 @@ int main(int argc, char** argv) {
                     }
                     ImGui::EndTable();
                 }
+                if (player_pads.draw(ctl.players, user + "/gamepad_mappings.txt", game.proc != 0, scale, kDim, kGood, kWarn)) {
+                    Controls file = load_controls(input_path);  // kept at once; changed keys wait for Save or PLAY
+                    std::copy(ctl.players, ctl.players + dcp::padassign::kPlayers, file.players);
+                    const bool ok = save_controls(input_path, file);
+                    if (ok) ctl_file = file;
+                    status = ok ? "Player controllers saved." : "Could not write " + input_path;
+                }
                 ImGui::SetNextItemWidth(220 * scale);
                 ImGui::SliderFloat("Fairy speed", &ctl.fairy_speed, 0.1f, 5.0f, "%.2f");
                 slider_active = slider_active || ImGui::IsItemActive();
@@ -2321,19 +2356,10 @@ int main(int argc, char** argv) {
                     status = "Defaults restored, controllers too (not saved yet).";
                 }
                 ImGui::SameLine();
-                if (ImGui::Button("Save")) {
-                    status = save_controls(input_path, ctl) ? "Saved " + input_path
-                                                            : "Could not write " + input_path;
-                    if (reset_pad_setups) {
-                        const std::string pads = user + "/gamepad_mappings.txt";
-                        if (SDL_GetPathInfo(pads.c_str(), nullptr) && !SDL_RemovePath(pads.c_str()))
-                            status = "Could not remove " + pads;
-                        reset_pad_setups = false;
-                    }
-                }
+                if (ImGui::Button("Save")) save_ctl();
                 ImGui::SameLine();
                 if (ImGui::Button("Revert")) {
-                    ctl = load_controls(input_path);
+                    ctl = ctl_file = load_controls(input_path);
                     reset_pad_setups = false;
                     status = "Reloaded from input.ini.";
                 }
@@ -2845,6 +2871,7 @@ int main(int argc, char** argv) {
             ImGui::BeginDisabled(!can_play);
             if (ImGui::Button(running ? "Running..." : "PLAY", play) || (pad_play && can_play)) {  // Start = Play
                 save_settings(settings_path, set);
+                if (!(ctl == ctl_file) || reset_pad_setups) save_ctl();
                 // An unreadable save (an encrypted console copy) crashes the game at the title: ask first.
                 bad_saves = dcp::save_check::bad_saves(std::filesystem::path(set.saves.empty() ? saves : set.saves));
                 bad_saves_status.clear();
@@ -3006,6 +3033,15 @@ int main(int argc, char** argv) {
         f.close();
         ok = ok && ss.str() == dcp::kInputDefaults && r.fairy_speed == d.fairy_speed && r.touch_screen == d.touch_screen &&
              r.deck_trackpads == d.deck_trackpads && r.touch_as_mouse == d.touch_as_mouse && r.mouse_attacks == d.mouse_attacks;
+        // Player controllers: written after the defaults, read back the same.
+        d.players[0].kind = dcp::padassign::Kind::Keyboard;
+        d.players[1] = dcp::padassign::parse_choice("pad 030000005e040000ea02000000007801 2 045e:02ea Test Pad");
+        d.players[3].kind = dcp::padassign::Kind::None;
+        ok = ok && save_controls(p, d);
+        r = load_controls(p);
+        for (int i = 0; ok && i < dcp::padassign::kPlayers; ++i)
+            ok = dcp::padassign::format_choice(r.players[i]) == dcp::padassign::format_choice(d.players[i]);
+        for (size_t i = 0; ok && i < d.binds.size(); ++i) ok = d.binds[i].value == r.binds[i].value;
         std::remove(p.c_str());
         if (!ok) return 3;
     }

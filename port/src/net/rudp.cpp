@@ -451,6 +451,50 @@ void punch(uint32_t ip_be, uint16_t port_be) {
         if (s.carrier) return s.carrier->punch(ip_be, port_be);
 }
 
+bool rebind_idle(uint16_t new_port) {
+    std::unique_ptr<Carrier> old;
+    SockSink* sink = nullptr;
+    int32_t sid = -1;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (auto& [id, s] : g_socks) {
+            if (!s.carrier) continue;
+            if (!s.conn_ctx.empty()) return false;
+            for (auto& [cid, x] : g_ctx)
+                if (x.sock == id && x.conn != -1) return false;
+            old = std::move(s.carrier), sink = s.sink.get(), sid = id;
+            break;
+        }
+    }
+    if (!old) return false;
+    uint16_t old_port = old->local_port();
+    run_port_map_hook(old_port, false);
+    old.reset();  // joins its I/O thread and frees the port
+    auto c = make_carrier(new_port, sink);
+    if (!c) c = make_carrier(old_port, sink);
+    uint16_t port = c ? c->local_port() : 0;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        auto s = g_socks.find(sid);
+        if (!c || s == g_socks.end()) return false;
+        s->second.carrier = std::move(c);
+    }
+    run_port_map_hook(port, true);
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        auto s = g_socks.find(sid);
+        if (s != g_socks.end() && s->second.carrier) s->second.carrier->start_stun(stun::configured_servers());
+    }
+    return port == new_port;
+}
+
+int32_t bound_socket() {
+    std::lock_guard<std::mutex> lk(g_mu);
+    for (auto& [id, s] : g_socks)
+        if (s.carrier) return int32_t(id);
+    return -1;
+}
+
 uint16_t bound_port() {
     std::lock_guard<std::mutex> lk(g_mu);
     for (auto& [id, s] : g_socks)

@@ -73,7 +73,12 @@ function isPublicIpv4(s: string): boolean {
 }
 // The UDP address peers are told to send to. A client may claim one (hello udp_ip, endpoint ip: its STUN / UPnP
 // mapping), but only its own: the address its WebSocket comes from, or one in the same /16 (carrier NATs map TCP and
-// UDP from one pool). Anything else would let a client aim every peer's hole punching at a third party.
+// UDP from one pool). Abuse it guards: every member of the claimant's rooms - strangers joining a public room too -
+// sends SYNs every 100 ms for 15 s per connect (and punches / probes) to the endpoint it is told, so a free claim
+// would aim many players' traffic at any third party with their addresses on it. The /16 keeps that inside the
+// claimant's own provider block. A narrower rule would break direct links of carrier-NAT players whose UDP leaves
+// from another pool address; a rejected claim (another provider, IPv6 WebSocket) is no longer fatal: clients that
+// have the relay fall back to it when the direct endpoint never answers.
 function trustedUdpIp(claim: string, peer: string): string {
   if (!isPublicIpv4(claim) || claim === peer) return peer;
   const a = ipv4(claim)!, b = ipv4(peer);
@@ -166,6 +171,20 @@ const MAX_HELD_EVENTS = 32;
 const MAX_CHAT = 120; // characters (code points) after control characters are stripped
 const CHAT_BURST = 5;
 const CHAT_PER_S = 1;
+// Relay (lobby_protocol.md 4.7, port/src/net/relay.h): P2P datagrams between two relay-capable members of one room,
+// as binary WebSocket messages 'D' 'C' 'R' | u8 1 | records (u16 member | u16 length | datagram), little endian; to
+// the lobby member = destination seat, from it = sending seat. Only for connections whose hello asked ("relay": 1);
+// never stored. Its own limits, in memory (not in the attachment: no write per frame): bytes and frames per
+// connection and bytes per room; relay frames are outside the MSG_PER_S bucket (a relayed game link sends up to
+// 1000 / RELAY_BATCH_MS per second). The frame count joins c.n (daily messages) every RELAY_FOLD frames and on close.
+const RELAY_VERSION = 1;
+const RELAY_BATCH_MS = 33; // clients gather their datagrams this long per message (each one is billed)
+const RELAY_BYTES_PER_S = 131072; // per connection, 1 s burst
+const RELAY_FRAMES_PER_S = 120; // per connection, 1 s burst
+const RELAY_ROOM_BYTES_PER_S = 393216; // per room, 1 s burst
+const RELAY_MAX_FRAME = 16384;
+const RELAY_MAX_DATAGRAM = 1400;
+const RELAY_FOLD = 64;
 const FRIEND_OPS = new Set(["friend_code", "friend_request", "friend_requests", "friend_accept", "friend_decline",
   "friend_remove", "friend_list"]);
 
@@ -202,6 +221,7 @@ interface Conn {
   account: string; // u64 decimal
   verified?: boolean; // hello carried the account's secret (friend ops allowed; lobby_protocol.md 4.1)
   presence?: boolean; // hello "presence" (default true); false = launcher status session, not shown online
+  relay?: boolean; // hello asked for the relay (4.7)
   game_data?: string; // set_presence (4.3): hex presence blob (the game's 0x78-B room info); kept with the socket only
   status?: string; // set_presence: hex 0xc0-B status field
   peer_ip: string; // CF-Connecting-IP
@@ -304,6 +324,10 @@ export class Lobby implements DurableObject {
   private sql: SqlStorage;
   private rooms = new Map<string, Room>();
   private chatRl = new Map<string, [number, number]>(); // cid -> chat tokens, last refill (unix ms)
+  // Relay buckets (4.7), memory only: cid -> bytes, frames, last refill (unix ms), frames not yet in c.n; room id ->
+  // bytes, last refill.
+  private relayRl = new Map<string, [number, number, number, number]>();
+  private relayRoomRl = new Map<string, [number, number]>();
   private ipSalt: string;
   private ipHmac: Promise<CryptoKey> | null = null;
   private graceMs: number;
@@ -496,6 +520,7 @@ export class Lobby implements DurableObject {
   private signalBody(r: Room, o: Conn, to: Conn): Json {
     const b: Json = { room_id: r.id, member_id: o.member, ip: o.udp_ip, port: o.udp_port };
     if (o.local_ip && o.local_port && o.peer_ip === to.peer_ip) b.local_ip = o.local_ip, b.local_port = o.local_port;
+    if (o.relay && to.relay) b.relay = 1; // both can relay (4.7); older clients see no change
     return b;
   }
   private signalPair(r: Room, a: { ws: WebSocket; c: Conn }, b: { ws: WebSocket; c: Conn }) {
@@ -517,6 +542,7 @@ export class Lobby implements DurableObject {
     delete r.members[mid];
     if (mids(r).length === 0) {
       this.rooms.delete(r.id);
+      this.relayRoomRl.delete(r.id);
       this.sql.exec("DELETE FROM rooms WHERE id = ?", Number(r.id));
       return;
     }
@@ -647,6 +673,7 @@ export class Lobby implements DurableObject {
     return this.chain;
   }
   async webSocketMessage(ws: WebSocket, msg: string | ArrayBuffer) {
+    if (typeof msg !== "string" && this.relayFrame(ws, new Uint8Array(msg))) return;
     let j: Json = null;
     if (typeof msg === "string") {
       try {
@@ -697,6 +724,8 @@ export class Lobby implements DurableObject {
   private drop(ws: WebSocket) {
     const c = ws.deserializeAttachment() as Conn | null;
     if (!c || c.cid === "") return; // dropped already (close after error)
+    const rr = this.relayRl.get(c.cid); // relay frames not yet in c.n (4.7)
+    if (rr) c.n = (c.n ?? 0) + rr[3], this.relayRl.delete(c.cid);
     if (c.room) {
       if (c.verified && this.graceMs) this.holdSeat(ws, c); // 1.1: the client may resume within the grace
       else this.leaveRoom(ws, c, 2);
@@ -710,6 +739,73 @@ export class Lobby implements DurableObject {
     if (n) this.sql.exec("INSERT INTO daily (day, messages) VALUES (?, ?) ON CONFLICT (day) DO UPDATE SET messages = messages + ?",
                          utcDay(), n, n);
     if (wasPresent && !this.present(c.account)) this.presenceEvent(c.account, false);
+  }
+
+  // ---- relay (4.7) ----
+  // A binary 'DCR' message from a relay connection: true = taken here (forwarded or dropped); false = not a relay
+  // frame (the normal path counts it as garbage). Synchronous: no storage, no await, nothing waits in the chain.
+  private relayFrame(ws: WebSocket, f: Uint8Array): boolean {
+    if (f.length < 4 || f[0] !== 0x44 || f[1] !== 0x43 || f[2] !== 0x52) return false;
+    const c = ws.deserializeAttachment() as Conn | null;
+    if (!c || !c.cid || !c.relay) return false;
+    const now = Date.now();
+    const [b0, f0, last, pend] = this.relayRl.get(c.cid) ?? [RELAY_BYTES_PER_S, RELAY_FRAMES_PER_S, now, 0];
+    const dt = Math.max(0, now - last) / 1000;
+    let bytes = Math.min(RELAY_BYTES_PER_S, b0 + dt * RELAY_BYTES_PER_S);
+    let frames = Math.min(RELAY_FRAMES_PER_S, f0 + dt * RELAY_FRAMES_PER_S);
+    let n = pend + 1;
+    if (n >= RELAY_FOLD) { // the message count, without a write per frame
+      c.n = (c.n ?? 0) + n;
+      n = 0;
+      this.save(ws, c);
+    }
+    const r = this.rooms.get(c.room);
+    const ok = f[3] === RELAY_VERSION && !!r && f.length <= RELAY_MAX_FRAME && frames >= 1 && bytes >= f.length;
+    if (ok) frames -= 1, bytes -= f.length;
+    this.relayRl.set(c.cid, [bytes, frames, now, n]);
+    if (!ok || !r) return true;
+    const [rb0, rlast] = this.relayRoomRl.get(r.id) ?? [RELAY_ROOM_BYTES_PER_S, now];
+    const rb = Math.min(RELAY_ROOM_BYTES_PER_S, rb0 + (Math.max(0, now - rlast) / 1000) * RELAY_ROOM_BYTES_PER_S);
+    if (rb < f.length) return this.relayRoomRl.set(r.id, [rb, now]), true;
+    this.relayRoomRl.set(r.id, [rb - f.length, now]);
+    // Whole frame checked first: a malformed one forwards nothing.
+    const recs: [number, number, number][] = []; // member, start, length
+    for (let at = 4; at < f.length;) {
+      if (f.length - at < 4) return true;
+      const m = f[at] | (f[at + 1] << 8), len = f[at + 2] | (f[at + 3] << 8);
+      if (!len || len > RELAY_MAX_DATAGRAM || f.length - at - 4 < len) return true;
+      recs.push([m, at + 4, len]);
+      at += 4 + len;
+    }
+    const out = new Map<number, number[]>(); // destination member -> record indexes
+    for (let i = 0; i < recs.length; ++i) {
+      const m = recs[i][0];
+      if (m === c.member) continue;
+      (out.get(m) ?? out.set(m, []).get(m)!).push(i);
+    }
+    for (const [m, idx] of out) {
+      const mem = r.members[m];
+      if (!mem || mem.away) continue;
+      const o = this.conn(mem.cid);
+      if (!o || !o.c.relay || o.c.room !== r.id) continue;
+      let size = 4;
+      for (const i of idx) size += 4 + recs[i][2];
+      const b = new Uint8Array(size);
+      b.set([0x44, 0x43, 0x52, RELAY_VERSION]);
+      let at = 4;
+      for (const i of idx) {
+        const [, start, len] = recs[i];
+        b[at] = c.member & 0xff, b[at + 1] = c.member >> 8, b[at + 2] = len & 0xff, b[at + 3] = len >> 8;
+        b.set(f.subarray(start, start + len), at + 4);
+        at += 4 + len;
+      }
+      try {
+        o.ws.send(b);
+      } catch {
+        /* closing */
+      }
+    }
+    return true;
   }
 
   // ---- identity + friends (lobby_protocol.md 4.1 / 4.2) ----
@@ -913,10 +1009,13 @@ export class Lobby implements DurableObject {
     c.presence = j.presence !== false;
     c.udp_port = int(j.udp_port) & 0xffff;
     c.udp_ip = trustedUdpIp(str(j.udp_ip), c.peer_ip);
+    if (j.relay === 1) c.relay = true;
     this.save(ws, c);
     this.notePlayer(account);
     const body: Json = { server_id: 1, account_id: c.account, your_ip: c.peer_ip, worlds: this.worldsJson(), verified };
     if (verified) body.friend_code = friendCodeDisplay(code);
+    if (c.relay) // only when asked: older clients get the reply they always got
+      body.relay = { v: RELAY_VERSION, batch_ms: RELAY_BATCH_MS, bytes_per_s: RELAY_BYTES_PER_S, max_frame: RELAY_MAX_FRAME };
     reply(body);
     if (verified && c.presence && !wasPresent) this.presenceEvent(account, true);
   }

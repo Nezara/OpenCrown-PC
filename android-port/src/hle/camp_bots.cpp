@@ -1248,6 +1248,73 @@ void dev_camp(uint32_t act) {
 }
 #endif
 
+// After a camp: every 5 s for 5 min one line with each NPC slot's actor state / position, how long it has stood still
+// (and how far the first human moved meanwhile) and its cursor hidden/grip/held. Diagnostics for reports of allies that
+// stop after a camp; DCP_NPC_AFTER_CAMP=0 turns it off. Player i = om+0xa8+0x10i (object id 7+i, as cursor 0xb+i at
+// om+0xe8; Pro: om+0x120+0x20i, inferred from the same table layout).
+struct Still {
+    float x, y, hx;
+    uint8_t st;
+    uint64_t since;
+};
+Still g_still[4];
+bool g_in_camp = false;
+uint64_t g_after_until = 0, g_after_next = 0;
+
+void after_camp(uint32_t act) {
+    static const bool off = [] { const char* e = std::getenv("DCP_NPC_AFTER_CAMP"); return e && *e == '0'; }();
+    if (off || !readable(act + 0xcc, 4)) return;
+    const int32_t round = rd<int32_t>(act + 0xcc);
+    const uint64_t vb = vblank_count();
+    if (round >= 11 && round <= 13) {
+        g_in_camp = true;
+        return;
+    }
+    if (g_in_camp) {
+        g_in_camp = false, g_after_until = vb + 18000, g_after_next = vb + 60;
+        std::memset(g_still, 0, sizeof g_still);
+        out("[npc-after] camp over (vblank %llu, round %d): NPC slots every 5 s for 5 min\n", (unsigned long long)vb, round);
+    }
+    if (vb >= g_after_until || vb < g_after_next) return;
+    g_after_next = vb + 300;
+    const uint32_t sc = rd<uint32_t>(kCtx);
+    if (!readable(sc, 0x100)) return;
+    const uint32_t pm = rd<uint32_t>(sc + kCtxPm), om = rd<uint32_t>(sc + kCtxOm);
+    if (!readable(pm, 4 * kSlotSize + 0x100) || !readable(om, 0x120)) return;
+    const uint32_t npc = rd<uint32_t>(kMasks);
+    float hx = 0;
+    for (int i = 0; i < 4; ++i) {  // the first human's x
+        const uint32_t s = pm + uint32_t(i) * kSlotSize, o = rd<uint32_t>(om + 0xa8 + uint32_t(i) * 0x10);
+        if (rd<int32_t>(s + kSlotType) != -1 && !(rd<uint32_t>(s + kSlotFlags) & npc) && readable(o, kPosY + 4)) {
+            hx = rd<float>(o + kPosX);
+            break;
+        }
+    }
+    char line[700];
+    int at = std::snprintf(line, sizeof line, "[npc-after] vb %llu r%d", (unsigned long long)vb, round);
+    const auto add = [&](const char* f, auto... a) {
+        if (at > 0 && at < int(sizeof line)) at += std::snprintf(line + at, sizeof line - at, f, a...);
+    };
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t s = pm + uint32_t(i) * kSlotSize, fl = rd<uint32_t>(s + kSlotFlags);
+        if (rd<int32_t>(s + kSlotType) == -1 || !(fl & npc)) continue;
+        const uint32_t o = rd<uint32_t>(om + 0xa8 + uint32_t(i) * 0x10);
+        if (!readable(o, kPosY + 4)) {
+            add(" | p%d noobj", i);
+            continue;
+        }
+        const float x = rd<float>(o + kPosX), y = rd<float>(o + kPosY);
+        const uint8_t st = rd<uint8_t>(o + kState);
+        Still& w = g_still[i];
+        if (!w.since || std::fabs(x - w.x) + std::fabs(y - w.y) > 3.f || st != w.st) w = {x, y, hx, st, vb};
+        add(" | p%d f%x st %02x pos %.0f,%.0f still %.0fs (human %+.0f)", i, fl, st, double(x), double(y), double(vb - w.since) / 60.0,
+            double(hx - w.hx));
+        const uint32_t c = rd<uint32_t>(om + kOmCursors + uint32_t(i) * 0x10);
+        if (readable(c, kCurHeld + 4)) add(" cur %u/%u/%d", rd<uint8_t>(c + kCurHidden), rd<uint8_t>(c + kCurGrip), rd<uint32_t>(c + kCurHeld) != 0);
+    }
+    std::fprintf(stderr, "%s\n", line);
+}
+
 // Start of every mode-2 Act frame, on the game thread, in place of `bl 0x813e8896(Act, 1)`: r0 = Act.
 void hook_act(Cpu& cpu) {
     const uint32_t act = cpu.reg(0);
@@ -1262,6 +1329,7 @@ void hook_act(Cpu& cpu) {
             g_cost.ns += ns, g_cost.worst = std::max(g_cost.worst, ns), g_cost.calls += uint64_t(g_calls), g_cost.call_ns += g_call_ns, ++g_cost.frames;
         }
     }
+    if (g_on) after_camp(act);
 #ifdef DCP_DEV_CAMP
     if (g_dev_on) dev_camp(act);
 #endif

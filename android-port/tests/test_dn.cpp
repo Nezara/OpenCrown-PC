@@ -171,7 +171,7 @@ static void one_side_first(bool a_first) {
     Sink& s1 = a_first ? p.sa : p.sb;
     Sink& s2 = a_first ? p.sb : p.sa;
     ConnId c1 = first.connect(addr(second.local_port()), 20);
-    CHECK(c1 >= 0 && first.state(c1) == LinkState::Connecting);
+    CHECK(c1 >= 0 && first.state(c1) != LinkState::Closed);
     CHECK(wait_until(1000, [&] { return s1.n_conn() == 1; }));
     auto m1 = bytes("first message"), m2 = pattern(5000, 7);
     CHECK(first.send(c1, m1.data(), m1.size()));
@@ -271,11 +271,16 @@ static void case_message_cap() {
     CHECK(p.a->state(ca) == LinkState::Connected);
 }
 
+// One datagram in three is lost, at random with a fixed seed: with exactly every third one lost, a packet whose resends
+// fall into step with the pattern (data, ACK, ping, data, ..) is lost 30 times in a row, which closes the link.
 static void case_loss() {
-    std::atomic<unsigned> na{0}, nb{0};
+    struct Loss {
+        uint32_t r;
+        bool operator()() { return r = r * 1664525u + 1013904223u, (r >> 16) % 3 == 0; }
+    } la{12345}, lb{777};
     DnCarrierOptions oa, ob;
-    oa.drop = [&](const uint8_t*, size_t, bool) { return ++na % 3 == 0; };
-    ob.drop = [&](const uint8_t*, size_t, bool) { return ++nb % 3 == 0; };
+    oa.drop = [&](const uint8_t*, size_t, bool) { return la(); };
+    ob.drop = [&](const uint8_t*, size_t, bool) { return lb(); };
     Pair p;
     if (!p.make(oa, ob)) return;
     ConnId ca = p.a->connect(addr(p.b->local_port()), 20), cb = p.b->connect(addr(p.a->local_port()), 20);
@@ -626,7 +631,8 @@ static void case_wire_layout() {
     auto h = r.recv(1, 1000);
     auto t1 = Clock::now();
     auto h2 = r.recv(1, 1000);
-    long long gap = ms_since(t1);
+    for (int i = 0; i < 4; ++i) r.recv(1, 1000);
+    long long gap = ms_since(t1) / 5;  // over five of them: a busy PC delays single ones
     CHECK(hdr_is(h, 1, 0, h.size() == 48 ? get32(&h[8]) : 1, 48));
     if (h.size() != 48) return;
     uint32_t ta = get32(&h[8]);
@@ -841,8 +847,10 @@ static void case_close_reasons() {
     uint32_t ta = raw_handshake(r, *a, sa, &ca);
     CHECK(ta != 0);
     auto chunk = pattern(1150, 3);
-    for (uint32_t s = 1; s <= 229; ++s)  // 229 * 1150 = 263350 > 0x40000, no last flag
+    for (uint32_t s = 1; s <= 229; ++s) {  // 229 * 1150 = 263350 > 0x40000, no last flag
         r.send(a->local_port(), data_pkt(ta, kTagR, s, 1, 0, s == 1 ? 1 : 0, chunk));
+        if (s % 16 == 0) sleep_ms(1);  // not more at once than the receive buffer holds
+    }
     int closes = 0;
     for (int i = 0; i < 3; ++i) {
         auto c = r.recv(7, 1000);

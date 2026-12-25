@@ -10,11 +10,14 @@ type Msg = Record<string, any>; // eslint-disable-line @typescript-eslint/no-exp
 
 class Client {
   inbox: Msg[] = [];
+  bins: Uint8Array[] = []; // binary messages (relay frames, 4.7)
   private waiters: (() => void)[] = [];
   private rid = 1;
   constructor(public ws: WebSocket) {
+    (ws as any).binaryType = "arraybuffer"; // eslint-disable-line @typescript-eslint/no-explicit-any
     ws.addEventListener("message", (e) => {
-      this.inbox.push(JSON.parse(e.data as string));
+      if (typeof e.data === "string") this.inbox.push(JSON.parse(e.data));
+      else this.bins.push(new Uint8Array(e.data as ArrayBuffer));
       for (const w of this.waiters.splice(0)) w();
     });
   }
@@ -493,6 +496,90 @@ describe("lobby protocol rev 1", () => {
     await c.req("hello", { proto: 1, name: "W", account_id: "0", udp_port: 1, udp_ip: "10.0.0.2" });
     expect((await c.req("endpoint", { port: 2 })).ip).toBe("10.0.0.1");
     await c.close();
+  });
+
+  it("relay (4.7): offered only when asked, signal marks capable pairs, frames forwarded between them only", async () => {
+    // 'DCR' frame: records [member, bytes]
+    const frame = (recs: [number, number[]][]) => {
+      const parts = [0x44, 0x43, 0x52, 1];
+      for (const [m, d] of recs) parts.push(m & 0xff, m >> 8, d.length & 0xff, d.length >> 8, ...d);
+      return new Uint8Array(parts);
+    };
+    const records = (f: Uint8Array) => {
+      const out: [number, number[]][] = [];
+      for (let at = 4; at < f.length;) {
+        const m = f[at] | (f[at + 1] << 8), n = f[at + 2] | (f[at + 3] << 8);
+        out.push([m, [...f.subarray(at + 4, at + 4 + n)]]);
+        at += 4 + n;
+      }
+      return out;
+    };
+    const settle = () => new Promise((r) => setTimeout(r, 100));
+    const [a, b, old] = [await Client.open("203.0.113.70"), await Client.open("198.51.100.70"), await Client.open("192.0.2.70")];
+    const ha = await a.req("hello", { proto: 1, version: 34, name: "RA", account_id: "0", udp_port: 41001, relay: 1 });
+    expect(ha.relay).toEqual({ v: 1, batch_ms: 33, bytes_per_s: 131072, max_frame: 16384 });
+    await b.req("hello", { proto: 1, version: 34, name: "RB", account_id: "0", udp_port: 41002, relay: 1 });
+    const ho = await old.hello("Old", "0", 41003);
+    expect(ho.err).toBe(0);
+    expect("relay" in ho).toBe(false); // an old client's reply is unchanged
+    const room = (await a.req("create_room", createReq())).room;
+    expect((await b.req("join", { room_id: room.room_id })).member_id).toBe(0x20);
+    expect((await old.req("join", { room_id: room.room_id })).member_id).toBe(0x30);
+    const sb = await b.take((m) => m.ev === "signal" && m.member_id === 0x10);
+    expect(sb.relay).toBe(1);
+    const sa = await a.take((m) => m.ev === "signal" && m.member_id === 0x20);
+    expect(sa.relay).toBe(1);
+    const so = await old.take((m) => m.ev === "signal" && m.member_id === 0x10);
+    expect("relay" in so).toBe(false);
+    const sao = await a.take((m) => m.ev === "signal" && m.member_id === 0x30);
+    expect("relay" in sao).toBe(false);
+    // a -> b; to the old client, to itself and to an empty seat nothing; b gets one frame stamped with a's seat
+    a.ws.send(frame([[0x20, [0x44, 0x43, 1, 3]], [0x30, [1]], [0x10, [2]], [0x40, [3]], [0x20, [7, 7]]]));
+    await settle();
+    expect(b.bins.length).toBe(1);
+    expect(records(b.bins[0])).toEqual([[0x10, [0x44, 0x43, 1, 3]], [0x10, [7, 7]]]);
+    expect(old.bins.length + a.bins.length).toBe(0);
+    // malformed (cut short, zero length, oversized datagram, wrong version): nothing forwarded
+    const cut = frame([[0x20, [1, 2, 3]]]).subarray(0, 9);
+    const big = frame([[0x20, Array(1401).fill(1)]]);
+    const v2 = frame([[0x20, [1]]]);
+    v2[3] = 2;
+    for (const f of [cut, frame([[0x20, []]]), big, v2]) a.ws.send(f);
+    // the old client's binary messages are plain garbage to the lobby (counted, never forwarded)
+    old.ws.send(frame([[0x10, [9]]]));
+    await settle();
+    expect(b.bins.length).toBe(1);
+    expect(a.bins.length).toBe(0);
+    // relay frames are outside the 20/s message bucket: 100 frames, then a request is still answered
+    for (let i = 0; i < 100; ++i) b.ws.send(frame([[0x10, [i & 0xff]]]));
+    expect((await b.req("worlds")).err).toBe(0);
+    await settle();
+    expect(a.bins.length).toBe(100);
+    expect(a.bins.map((f) => records(f)[0][1][0])).toEqual([...Array(100).keys()]); // in order
+    // frame budget (120/s, 1 s burst, mostly spent above): most of a burst of 200 more is dropped
+    a.bins = [];
+    for (let i = 0; i < 200; ++i) b.ws.send(frame([[0x10, [1]]]));
+    expect((await b.req("worlds")).err).toBe(0); // all 200 processed
+    await settle();
+    expect(a.bins.length).toBeGreaterThanOrEqual(15);
+    expect(a.bins.length).toBeLessThan(200);
+    // over the frame size cap: dropped
+    await new Promise((r) => setTimeout(r, 1100));
+    a.bins = [];
+    const recs: [number, number[]][] = [];
+    for (let i = 0; i < 12; ++i) recs.push([0x10, Array(1400).fill(i)]);
+    b.ws.send(frame(recs)); // 16852 B > 16384
+    b.ws.send(frame(recs.slice(0, 11))); // 15448 B
+    await settle();
+    expect(a.bins.length).toBe(1);
+    expect(records(a.bins[0]).length).toBe(11);
+    // not in a room: nothing
+    await b.req("leave", { room_id: room.room_id });
+    a.bins = [];
+    b.ws.send(frame([[0x10, [1]]]));
+    await settle();
+    expect(a.bins.length).toBe(0);
+    for (const c of [a, b, old]) await c.close();
   });
 
   it("signal: LAN candidate only to peers behind the same public address", async () => {

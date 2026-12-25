@@ -54,7 +54,7 @@ Dragon's Crown Pro is a beautiful game made by a small studio. If you enjoy it h
 - 🖥️ **Runs natively on Windows and Linux.** No PS4 emulator; the game's code runs as a regular Windows or Linux program.
 - 🕹️ **Steam Deck ready.** One AppImage file, playable from Game Mode: the launcher works with the controller and touch screen, the right trackpad steers the fairy pointer and tapping the screen sends the fairy to that spot.
 - 🎨 **Rewritten renderer** on SDL GPU (Direct3D 12 or Vulkan on Windows, Vulkan on Linux) with an OpenGL 3.3 fallback, at 1080p or **4K** (the PS4 Pro mode). Render resolution from 720p to 4K, **VSync**, and **AMD FSR 1** upscaling and sharpening.
-- 🎮 **Gamepads** (Xbox, DualShock / DualSense and others through SDL3), up to 4 local players, with rumble (can be switched off). **Controller setup** fixes pads whose buttons come out wrong.
+- 🎮 **Gamepads** (Xbox, DualShock / DualSense and others through SDL3), up to 4 local players, with rumble (can be switched off). **Controller setup** fixes pads whose buttons come out wrong, and **Player controllers** *(new in 1.4.1)* picks the controller each local player uses.
 - ⌨️ **Keyboard and mouse** with mouse attacks and the fairy pointer on the mouse, all rebindable.
 - 🔄 **Dynamic button prompts.** On-screen prompts switch between PlayStation buttons and your keyboard / mouse keys, following whichever you used last, and show your own bindings.
 - 💾 **PS4/PS5-compatible saves.** Save files are byte-identical to the console's, so you can bring your PS4/PS5 progress over and take it back.

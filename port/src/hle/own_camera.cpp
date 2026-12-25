@@ -249,6 +249,9 @@ uint64_t g_host_word_at = 0;
 bool g_host_word_on = false;
 uint64_t g_room_sent_v = ~0ull;
 uint64_t g_room_bad_ms = 0;  // host: since when a linked peer has gone unheard while the room was on
+int g_room_linked = 0;          // host: linked peers at the last room tick (a change: every peer says hello again)
+bool g_room_strict = true;      // host: not every peer heard since that change
+int32_t g_room_round = -1;      // guest: our round at the host's last word
 struct Peer {
     int32_t round, stage;
     Rect view;
@@ -269,6 +272,7 @@ int8_t g_lease_dir = 0;  // dir of the group renewing its lease (SetLimitA -> Se
 uint64_t g_lock_sent_v = ~0ull;
 bool g_lock_log = true;
 
+bool adventure_round(int32_t r) { return r >= 0 && r != 9 && r < 0xff; }
 uint64_t now_ms() { return GetTickCount64(); }
 int32_t stage_of(uint64_t g) {
     uint64_t act = rd<uint64_t>(g + 0x88);
@@ -286,6 +290,7 @@ void group_range(uint64_t grp, int32_t& lo, int32_t& hi) {
 }
 // 0x464b90's overlap test after its sentinel check (464c21..464cbc), for any rect.
 bool overlaps(uint64_t grp, const Rect& v) {
+    if (v.l >= v.r) return false;  // initial sentinel (+1e5 / -1e5): the game's test says no (464bc6..464c1c)
     int32_t lo, hi;
     group_range(grp, lo, hi);
     if (v.a < lo && lo <= v.l) return true;
@@ -318,24 +323,33 @@ int8_t forward_dir(uint64_t grp, const Rect& v, int32_t move) {
     int32_t c = v.centre();
     return hi - c >= c - lo ? 1 : -1;
 }
-// Groups are kept for the stage they started in (pointers are not read after a stage change).
+// Groups are kept for the stage they started in (pointers are not read after a stage change). A guest also drops the
+// host's list: the next one names the new stage.
+uint64_t g_stage_since_ms = 0;
 void rekey(uint64_t g) {
     int32_t r = round_of(g), s = stage_of(g);
     if (r == g_key_round && s == g_key_stage) return;
-    g_key_round = r, g_key_stage = s, g_groups.clear(), g_lease_dir = 0, g_seen = false;
-    if (is_host()) {
-        std::lock_guard<std::mutex> lk(g_lock_mu);
-        g_hold_l = -kNoLimit, g_hold_r = kNoLimit;
-    }
+    g_key_round = r, g_key_stage = s, g_groups.clear(), g_lease_dir = 0, g_seen = false, g_stage_since_ms = now_ms();
+    std::lock_guard<std::mutex> lk(g_lock_mu);
+    if (!is_host()) g_host_at_ms = 0, g_host_running.clear();
+    g_hold_l = -kNoLimit, g_hold_r = kNoLimit;
 }
 const Group* find_group(int32_t id) {
     for (const Group& x : g_groups)
         if (x.id == id) return &x;
     return nullptr;
 }
-bool host_heard(uint64_t g) {  // a host with the feature spoke about this stage lately
+bool host_known(uint64_t g) {  // the host has listed this stage at least once
     std::lock_guard<std::mutex> lk(g_lock_mu);
-    return g_host_at_ms && now_ms() - g_host_at_ms < 3000 && g_host_round == round_of(g) && g_host_stage == stage_of(g);
+    return g_host_at_ms && g_host_round == round_of(g) && g_host_stage == stage_of(g);
+}
+// The host's list for this stage stands while it is fresh, and also while the host is silent altogether (a hitch,
+// a loss burst: side datagrams are not resent); a host that went on talking 3 s past its last list runs no lock.
+bool host_heard(uint64_t g) {
+    std::lock_guard<std::mutex> lk(g_lock_mu);
+    if (!g_host_at_ms || g_host_round != round_of(g) || g_host_stage != stage_of(g)) return false;
+    const uint64_t t = now_ms();
+    return t - g_host_at_ms < 3000 || g_host_word_at < g_host_at_ms + 3000;
 }
 bool host_runs(int32_t id, int8_t* dir = nullptr) {
     std::lock_guard<std::mutex> lk(g_lock_mu);
@@ -351,8 +365,16 @@ void on_side(int32_t ctx, const uint8_t* d, size_t n) {
     std::lock_guard<std::mutex> lk(g_lock_mu);
     if (type == 1 && n >= 8 + 6 * 4) {
         Peer& peer = g_peer_views[ctx];
-        peer.round = rd<int32_t>(p + 8), peer.stage = rd<int32_t>(p + 12), peer.at_ms = now_ms();
-        peer.view = {rd<int32_t>(p + 16), rd<int32_t>(p + 20), rd<int32_t>(p + 24), rd<int32_t>(p + 28)};
+        int32_t round = rd<int32_t>(p + 8), stage = rd<int32_t>(p + 12);
+        Rect v{rd<int32_t>(p + 16), rd<int32_t>(p + 20), rd<int32_t>(p + 24), rd<int32_t>(p + 28)};
+        const uint64_t t = now_ms();
+        // The view test's crossing cases compare the view with the previous frame (a, b); a view sampled
+        // every 6th frame almost never shows that frame, so a guest crossing a section about as wide as its view
+        // started nothing and the host's own view started it later, pulling the guest back to its edge
+        // (626 units in a test run). Compare with the previous sample of the same stage instead.
+        bool same = peer.at_ms && t - peer.at_ms < 2000 && peer.round == round && peer.stage == stage;
+        if (same && peer.view.l < peer.view.r && v.l < v.r) v.a = peer.view.l, v.b = peer.view.r;
+        peer.round = round, peer.stage = stage, peer.at_ms = t, peer.view = v;
         peer.heading.update(peer.view.centre(), peer.at_ms);
     } else if (type == 3 && n >= 9) {
         g_hello_at[ctx] = now_ms();
@@ -396,7 +418,7 @@ void lock_tick(uint64_t g) {
     if (!g_sys || v == g_lock_sent_v) return;
     g_lock_sent_v = v;
     rekey(g);
-    if (v % 6) {  // the hold every frame (the game resets its lease every frame: a 1-in-6 hold shook the camera, report 51)
+    if (v % 6) {  // the hold every frame (the game resets its lease every frame: a 1-in-6 hold shook the camera)
         int32_t l, r;
         current_hold(g, l, r);
         apply_hold(l, r);
@@ -466,9 +488,16 @@ void lock_tick(uint64_t g) {
 // Room agreement: separate cameras are on only when the host wants them (its DCP_OWN_CAMERA, on unless "0") and every
 // peer it is linked to runs this feature, so a room with an older build or an Android player keeps the shared camera
 // on every machine. Each machine sends side datagram 3 {flags: 1 host, 2 on (host's decision)} about twice a second
-// while online; the host decides, guests follow its last word (silence for 3 s = off). State is above, by g_lock_mu.
+// while online; the host decides, guests follow its last word. State is above, by g_lock_mu.
+// Silence alone does not end an agreed room during an adventure: the words stop in a loss burst or a hitch while the
+// game's own (resent) stream goes on, and a guest that fell back to the shared camera mid-stage had its view pulled
+// towards the host's and its player dragged back by the screen wall 0x2b1200 while the host walked on
+// (490 units in 6 s with the stick held forward). A guest turns off when the host says so, when it leaves the
+// room (online() false) or when the round changes during the silence; the host keeps a peer it heard in the last 60 s
+// unless the number of linked peers changes (then every peer must say hello again, with the 5 s grace).
 
 void room_tick(uint64_t g) {
+    if (!adventure_round(round_of(g))) g_groups.clear(), g_key_round = -1;  // left the stage: its objects are gone
     uint64_t v = dcp::hle::vblank_count_public();
     if (v == g_room_sent_v || v % 30) return;
     g_room_sent_v = v;
@@ -483,21 +512,27 @@ void room_tick(uint64_t g) {
         std::memcpy(b, &magic, 4), std::memcpy(b + 4, &type, 4);
         const uint64_t t = now_ms();
         if (host) {
-            int linked = dcp::net::rudp::side_peers(), heard = 0;
+            int linked = dcp::net::rudp::side_peers(), heard = 0, heard_long = 0;
             {
                 std::lock_guard<std::mutex> lk(g_lock_mu);
-                for (auto& [ctx, at] : g_hello_at) heard += t - at < 3000;
+                if (linked != g_room_linked) g_room_linked = linked, g_room_strict = true, g_hello_at.clear();
+                for (auto& [ctx, at] : g_hello_at) heard += t - at < 3000, heard_long += t - at < 60000;
             }
+            if (heard >= linked) g_room_strict = false;
             // A peer that has not said hello yet (a joiner still connecting, a lobby reconnect) turns the room off only
             // after 5 s: a joiner who left again within a second switched both players to the shared camera mid-fight.
-            bool ok = g_want && linked > 0 && heard >= linked;
+            bool ok = g_want && linked > 0 &&
+                      (heard >= linked ||
+                       (g_room_on && !g_room_strict && adventure_round(round_of(g)) && heard_long >= linked));
             if (ok || !g_room_on || !g_want || linked == 0) g_room_bad_ms = 0;
             else if (!g_room_bad_ms) g_room_bad_ms = t;
             g_room_on = ok || (g_room_bad_ms && t - g_room_bad_ms < 5000);
             b[8] = uint8_t(1 | (g_room_on ? 2 : 0));
         } else {
             std::lock_guard<std::mutex> lk(g_lock_mu);
-            g_room_on = g_host_word_at && t - g_host_word_at < 3000 && g_host_word_on;
+            int32_t r = round_of(g);
+            if (g_host_word_at && t - g_host_word_at < 3000) g_room_on = g_host_word_on, g_room_round = r;
+            else g_room_on = g_room_on && r == g_room_round && adventure_round(r);
         }
         dcp::net::rudp::side_broadcast(b, sizeof b);
     }
@@ -515,10 +550,18 @@ DCP_SYSV uint64_t group_in_view(uint64_t grp) {
     int32_t id = rd<int32_t>(grp + 0x1f8);
     if (find_group(id)) return 1;  // started this frame already (should not be waiting again)
     if (!is_host()) {
-        if (!host_heard(g)) return r;  // host without the feature: the game's own rule
+        if (!host_heard(g)) {
+            // Not listed for this stage yet (we loaded first, the host is still loading): wait for it
+            // rather than start a guest-only group with the game's two-sided lease that no host list ends.
+            // Then the game's rule.
+            if (!host_known(g) && now_ms() - g_stage_since_ms < 10000) return 0;
+            return r;  // host without a lock running: the game's own rule
+        }
         int8_t dir = 0;
         if (!host_runs(id, &dir)) return 0;
-        g_groups.push_back({grp, id, dir});
+        Group x{grp, id, dir};
+        group_range(grp, x.lo, x.hi);  // used if this machine becomes the host
+        g_groups.push_back(x);
         lock_log("start (host)", id, dir);
         return 1;
     }
@@ -552,8 +595,21 @@ DCP_SYSV uint64_t group_in_view(uint64_t grp) {
 // Replaces `call 0x464e30` (live enemy count) at 0x464ae2: a guest's group never ends by count while the host runs it.
 DCP_SYSV uint64_t group_count(uint64_t grp) {
     uint64_t g = gs();
-    if (g && g_sys && gate(g) && !is_host() && host_runs(rd<int32_t>(grp + 0x1f8))) return 0x7fffffff;
+    if (g && g_sys && gate(g) && !is_host() && host_heard(g) && host_runs(rd<int32_t>(grp + 0x1f8))) return 0x7fffffff;
     return reinterpret_cast<Fn1>(g_base + 0x464e30)(grp);
+}
+
+// Replaces `call 0x372000` at 0x371bf1 in the camera's per-frame post-update 0x371ba0, which runs in every camera
+// state. cam_player's loops (AIUpdate 0x3721a0) do not run while the camera is in its event state (+0x5b 0x90: the
+// Ancient Dragon intro, ~9 s): the room word and the lock messages stopped on both machines, so the guest fell back
+// to the shared camera when the intro ended (its view jumped to the host's and the screen wall shoved its player).
+// Normal states are unchanged: cam_player ticks first in the same frame and the ticks run once per vblank.
+DCP_SYSV uint64_t cam_post(uint64_t cam) {
+    if (uint64_t g = gs()) {
+        room_tick(g);
+        if (gate(g)) lock_tick(g);
+    }
+    return reinterpret_cast<Fn1>(g_base + 0x372000)(cam);
 }
 
 // Replace the lease setters in 0x464970 (`call 0x113f0` at 0x464b53, `jmp 0x11410` at 0x464b65): the back edge of
@@ -696,7 +752,7 @@ struct LockSite {
 };
 constexpr LockSite kInView{0x4648ea, 0xe8, 0x464b90}, kCount{0x464ae2, 0xe8, 0x464e30},
     kLeaseL{0x464b53, 0xe8, 0x113f0}, kLeaseR{0x464b65, 0xe9, 0x11410}, kClampA{0xf3ed8, 0xe8, 0x11450},
-    kClampB{0xf3f5e, 0xe8, 0x11450};
+    kClampB{0xf3f5e, 0xe8, 0x11450}, kPost{0x371bf1, 0xe8, 0x372000};
 constexpr uint32_t kLimA = 0x11430, kLimB = 0x11440;  // lease getters (7 bytes each, then nop padding)
 
 }  // namespace
@@ -718,7 +774,7 @@ void install(uint8_t* base) {
         std::fprintf(stderr, "own_camera: unexpected bytes at the camera receive / send sites; not installed\n");
         return;
     }
-    for (const LockSite& s : {kInView, kCount, kLeaseL, kLeaseR, kClampA, kClampB}) {
+    for (const LockSite& s : {kInView, kCount, kLeaseL, kLeaseR, kClampA, kClampB, kPost}) {
         uint8_t want[5] = {s.op};
         put_rel32(want + 1, base + s.target, base + s.site + 5);
         if (std::memcmp(base + s.site, want, 5)) {
@@ -768,6 +824,8 @@ void install(uint8_t* base) {
     m.p = lease_r, m.jmp_abs(reinterpret_cast<uint64_t>(&lease_right));
     uint8_t* clamp = page + 0x200;  // both clamp sites: mov rsi,rbx (the actor)
     m.p = clamp, m.b({0x48, 0x89, 0xde}), m.jmp_abs(reinterpret_cast<uint64_t>(&lease_on));
+    uint8_t* post = page + 0x260;  // camera post-update: plain jump (the camera stays in rdi)
+    m.p = post, m.jmp_abs(reinterpret_cast<uint64_t>(&cam_post));
     uint8_t *get_a = page + 0x220, *get_b = page + 0x240;  // lease getters: plain jumps (the caller's return address stays)
     m.p = get_a, m.jmp_abs(reinterpret_cast<uint64_t>(&lim_a));
     m.p = get_b, m.jmp_abs(reinterpret_cast<uint64_t>(&lim_b));
@@ -781,7 +839,8 @@ void install(uint8_t* base) {
     bool out_of_range = !fits_rel32(rx, base + kRx + 5);
     for (uint32_t a : kSends) out_of_range |= !fits_rel32(tx, base + a + 5);
     const std::pair<LockSite, uint8_t*> lock_hooks[] = {{kInView, inview}, {kCount, count}, {kLeaseL, lease_l},
-                                                        {kLeaseR, lease_r}, {kClampA, clamp}, {kClampB, clamp}};
+                                                        {kLeaseR, lease_r}, {kClampA, clamp}, {kClampB, clamp},
+                                                        {kPost, post}};
     for (auto& [s, to] : lock_hooks) out_of_range |= !fits_rel32(to, base + s.site + 5);
     out_of_range |= !fits_rel32(get_a, base + kLimA + 5) || !fits_rel32(get_b, base + kLimB + 5);
     if (out_of_range) {

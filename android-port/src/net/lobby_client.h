@@ -58,8 +58,8 @@ public:
     const std::string& url() const;
     Dialect dialect() const;
 
-    // Saulob dialect only. Binary frames from the lobby go to `fn` (called on the lobby thread). send_binary queues
-    // one binary frame (at most kBinaryQueue waiting, more are dropped; nothing while the link is down or paused after
+    // Relay frames ('DR' on the shared server, 'DCR' net/relay.h on ours, only after its hello reply offered it).
+    // Binary frames from the lobby go to `fn` (called on the lobby thread). send_binary queues one binary frame (at most kBinaryQueue waiting, more are dropped; nothing while the link is down or paused after
     // a reconnect); false = dropped.
     void set_binary_handler(std::function<void(const uint8_t*, size_t)> fn);
     bool send_binary(const uint8_t* p, size_t n);

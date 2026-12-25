@@ -23,6 +23,9 @@
 //   0x812f32ac  state 1 `bl 0x812f3002` (live enemy count)            -> blx S_COUNT: r0 = group
 //   0x812f32fe  lease renew `bl 0x8101616a` (SetLimitA)               -> blx S_LEASE_A: r0 = ViewCamera, r1, r7 = group
 //   0x812f3306  `bl 0x81016176` (SetLimitB; a plain bl on 1.09)       -> blx S_LEASE_B: r0 = ViewCamera, r1
+//   0x8128a282  camera per-frame post-update 0x8128a24a (PS4 0x371ba0; called in every camera state) `adds r0,r4,#0 ;
+//               bl 0x81289be2` (PS4 `call 0x372000` at 0x371bf1) -> bl POST relay: blx S_POST (ticks), then b.w
+//               0x81289be2 with r0 = camera again.
 //   0x81099af0 / 0x81099b58  move commit x clamps `bl 0x81012f50` (lease active) -> blx S_CLAMP: r0 = ViewCamera, r6 = actor
 // At every BL site r0-r3, ip, lr are caller-saved; the hooks set only r0 (S_RX: r2).
 // Gate (every call, a dozen reads): psys+0xb4a8 & [0x8183e684] (the slot recompute 0x81393472 sets it while the net
@@ -72,7 +75,7 @@ Memory* g_mem = nullptr;
 thread_local Cpu* t_cpu = nullptr;  // the guest core of the hook running on this host thread (for Cpu::call)
 bool g_filter = true, g_rx = true, g_local = true;
 uint64_t g_log_n = 0, g_log_next = 0;
-long g_rx_muted[7] = {}, g_filtered = 0, g_local_applied = 0, g_self_applied = 0, g_rx_other = 0;
+long g_rx_muted[7] = {}, g_filtered = 0, g_local_applied = 0, g_self_applied = 0, g_rx_other = 0, g_post_calls = 0;
 
 template <class T> T rd(uint32_t a) { return g_mem->read<T>(a); }  // 0 for unmapped memory
 uint32_t gcall(uint32_t fn, std::initializer_list<uint32_t> args) { return t_cpu ? t_cpu->call(fn, args) : 0; }
@@ -142,9 +145,9 @@ void log_line(uint32_t g) {
                        in_stage(g, p), rd<float>(p + 0x304), rec ? rd<int32_t>(rec + 0x21dc) : -9,
                        rec ? rd<uint32_t>(rec + 0x21e0) : 0, rec ? rd<int32_t>(rec + 0x21d8) : -9);
   }
-  std::snprintf(b + n, sizeof b - n, " | filtered %ld rx-muted %ld/%ld/%ld/%ld/%ld/%ld type4 %ld sends in-send %ld local %ld\n",
+  std::snprintf(b + n, sizeof b - n, " | filtered %ld rx-muted %ld/%ld/%ld/%ld/%ld/%ld type4 %ld sends in-send %ld local %ld post %ld\n",
                 g_filtered, g_rx_muted[1], g_rx_muted[2], g_rx_muted[3], g_rx_muted[4], g_rx_muted[5], g_rx_muted[6],
-                g_rx_other, g_self_applied, g_local_applied);
+                g_rx_other, g_self_applied, g_local_applied, g_post_calls);
   std::fputs(b, stderr);
 }
 
@@ -188,6 +191,17 @@ void hook_player_pb(Cpu& c) {
 void hook_player_ai(Cpu& c) {
   enter(c);
   c.set_reg(0, cam_player(c.reg(0), int32_t(c.reg(1)), 0));
+}
+// Camera post-update (relay before 0x81289be2). cam_player's loops do not run while the camera is in its event
+// state (the Ancient Dragon intro, ~9 s): the room word and the lock messages stopped, so the guest fell back to the
+// shared camera when the intro ended. Normal states are unchanged: the ticks run once per vblank.
+void hook_post(Cpu& c) {
+  enter(c);
+  ++g_post_calls;
+  if (uint32_t g = gs()) {
+    room_tick(g);
+    if (gate(g)) lock_tick(g);
+  }
 }
 
 // Camera commands (PC own_camera.cpp, notes/map/wide_camera.md 11): host-owned, built by SendDiffs on every machine,
@@ -289,6 +303,9 @@ uint64_t g_host_word_at = 0;
 bool g_host_word_on = false;
 uint64_t g_room_next_v = 0;
 uint64_t g_room_bad_ms = 0;  // host: since when a linked peer has gone unheard while the room was on
+int g_room_linked = 0;          // host: linked peers at the last room tick (a change: every peer says hello again)
+bool g_room_strict = true;      // host: not every peer heard since that change
+int32_t g_room_round = -1;      // guest: our round at the host's last word
 struct Peer {
   int32_t round, stage;
   Rect view;
@@ -311,6 +328,7 @@ bool g_lock_log = true;
 uint64_t g_host_v = ~0ull;  // is_host() cache: one IsHost call per vblank
 bool g_host_cached = false;
 
+bool adventure_round(int32_t r) { return r >= 0 && r != 9 && r < 0xff; }
 uint64_t now_ms() {
   return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
                       std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -340,6 +358,7 @@ void group_range(uint32_t grp, int32_t& lo, int32_t& hi) {
 }
 // 0x812f2d62's overlap test after its sentinel check (0x812f2e20..0x812f2e5a), for any rect.
 bool overlaps(uint32_t grp, const Rect& v) {
+  if (v.l >= v.r) return false;  // initial sentinel (+1e5 / -1e5): the game's test says no (0x812f2d62)
   int32_t lo, hi;
   group_range(grp, lo, hi);
   if (lo > v.a && lo <= v.l) return true;
@@ -371,24 +390,34 @@ int8_t forward_dir(uint32_t grp, const Rect& v, int32_t move) {
   int32_t c = v.centre();
   return hi - c >= c - lo ? 1 : -1;
 }
-// Groups are kept for the stage they started in (pointers are not read after a stage change).
+// Groups are kept for the stage they started in (pointers are not read after a stage change). A guest also drops the
+// host's list: the next one names the new stage.
+uint64_t g_stage_since_ms = 0;
 void rekey(uint32_t g) {
   int32_t r = round_of(g), s = stage_of(g);
   if (r == g_key_round && s == g_key_stage) return;
-  g_key_round = r, g_key_stage = s, g_groups.clear(), g_lease_dir = 0, g_seen = false;
-  if (is_host()) {
-    std::lock_guard<std::mutex> lk(g_lock_mu);
-    g_hold_l = -kNoLimit, g_hold_r = kNoLimit;
-  }
+  g_key_round = r, g_key_stage = s, g_groups.clear(), g_lease_dir = 0, g_seen = false, g_stage_since_ms = now_ms();
+  bool host = is_host();
+  std::lock_guard<std::mutex> lk(g_lock_mu);
+  if (!host) g_host_at_ms = 0, g_host_running.clear();
+  g_hold_l = -kNoLimit, g_hold_r = kNoLimit;
 }
 const Group* find_group(int32_t id) {
   for (const Group& x : g_groups)
     if (x.id == id) return &x;
   return nullptr;
 }
-bool host_heard(uint32_t g) {  // a host with the feature spoke about this stage lately
+bool host_known(uint32_t g) {  // the host has listed this stage at least once
   std::lock_guard<std::mutex> lk(g_lock_mu);
-  return g_host_at_ms && now_ms() - g_host_at_ms < 3000 && g_host_round == round_of(g) && g_host_stage == stage_of(g);
+  return g_host_at_ms && g_host_round == round_of(g) && g_host_stage == stage_of(g);
+}
+// The host's list for this stage stands while it is fresh, and also while the host is silent altogether (a hitch,
+// a loss burst: side datagrams are not resent); a host that went on talking 3 s past its last list runs no lock.
+bool host_heard(uint32_t g) {
+  std::lock_guard<std::mutex> lk(g_lock_mu);
+  if (!g_host_at_ms || g_host_round != round_of(g) || g_host_stage != stage_of(g)) return false;
+  const uint64_t t = now_ms();
+  return t - g_host_at_ms < 3000 || g_host_word_at < g_host_at_ms + 3000;
 }
 bool host_runs(int32_t id, int8_t* dir = nullptr) {
   std::lock_guard<std::mutex> lk(g_lock_mu);
@@ -409,8 +438,16 @@ void on_side(int32_t ctx, const uint8_t* d, size_t n) {
   std::lock_guard<std::mutex> lk(g_lock_mu);
   if (type == 1 && n >= 8 + 6 * 4) {
     Peer& peer = g_peer_views[ctx];
-    peer.round = get32(d + 8), peer.stage = get32(d + 12), peer.at_ms = now_ms();
-    peer.view = {get32(d + 16), get32(d + 20), get32(d + 24), get32(d + 28)};
+    int32_t round = get32(d + 8), stage = get32(d + 12);
+    Rect v{get32(d + 16), get32(d + 20), get32(d + 24), get32(d + 28)};
+    const uint64_t t = now_ms();
+    // The view test's crossing cases compare the view with the previous frame (a, b); a view sampled
+    // every 6th frame almost never shows that frame, so a guest crossing a section about as wide as its view
+    // started nothing and the host's own view started it later, pulling the guest back to its edge
+    // (626 units in a test run). Compare with the previous sample of the same stage instead.
+    bool same = peer.at_ms && t - peer.at_ms < 2000 && peer.round == round && peer.stage == stage;
+    if (same && peer.view.l < peer.view.r && v.l < v.r) v.a = peer.view.l, v.b = peer.view.r;
+    peer.round = round, peer.stage = stage, peer.at_ms = t, peer.view = v;
     peer.heading.update(peer.view.centre(), peer.at_ms);
   } else if (type == 3 && n >= 9) {
     g_hello_at[ctx] = now_ms();
@@ -530,8 +567,15 @@ void lock_tick(uint32_t g) {
 // Room agreement: separate cameras are on only when the host wants them (its DCP_OWN_CAMERA, on unless "0") and every
 // peer it is linked to runs this feature, so a room with an older build keeps the shared camera on every machine.
 // Each machine sends side datagram 3 {flags: 1 host, 2 on (host's decision)} about twice a second while online; the
-// host decides, guests follow its last word (silence for 3 s = off). State is above, by g_lock_mu.
+// host decides, guests follow its last word. State is above, by g_lock_mu.
+// Silence alone does not end an agreed room during an adventure: the words stop in a loss burst or a hitch while the
+// game's own (resent) stream goes on, and a guest that fell back to the shared camera mid-stage had its view pulled
+// towards the host's and its player dragged back by the screen wall while the host walked on.
+// A guest turns off when the host says so, when it leaves the room (online() false) or when the round changes during
+// the silence; the host keeps a peer it heard in the last 60 s unless the number of linked peers changes (then every
+// peer must say hello again, with the 5 s grace).
 void room_tick(uint32_t g) {
+  if (!adventure_round(round_of(g))) g_groups.clear(), g_key_round = -1;  // left the stage: its objects are gone
   uint64_t v = vblank_count();
   if (v < g_room_next_v) return;
   g_room_next_v = v - v % 30 + 30;
@@ -546,21 +590,27 @@ void room_tick(uint32_t g) {
     std::memcpy(b, &magic, 4), std::memcpy(b + 4, &type, 4);
     const uint64_t t = now_ms();
     if (host) {
-      int linked = dcp::net::rudp::side_peers(), heard = 0;
+      int linked = dcp::net::rudp::side_peers(), heard = 0, heard_long = 0;
       {
         std::lock_guard<std::mutex> lk(g_lock_mu);
-        for (auto& [ctx, at] : g_hello_at) heard += t - at < 3000;
+        if (linked != g_room_linked) g_room_linked = linked, g_room_strict = true, g_hello_at.clear();
+        for (auto& [ctx, at] : g_hello_at) heard += t - at < 3000, heard_long += t - at < 60000;
       }
+      if (heard >= linked) g_room_strict = false;
       // A peer that has not said hello yet (a joiner still connecting, a lobby reconnect) turns the room off only
       // after 5 s: a joiner who left again within a second switched both players to the shared camera mid-fight.
-      bool ok = g_want && linked > 0 && heard >= linked;
+      bool ok = g_want && linked > 0 &&
+                (heard >= linked ||
+                 (g_room_on && !g_room_strict && adventure_round(round_of(g)) && heard_long >= linked));
       if (ok || !g_room_on || !g_want || linked == 0) g_room_bad_ms = 0;
       else if (!g_room_bad_ms) g_room_bad_ms = t;
       g_room_on = ok || (g_room_bad_ms && t - g_room_bad_ms < 5000);
       b[8] = uint8_t(1 | (g_room_on ? 2 : 0));
     } else {
       std::lock_guard<std::mutex> lk(g_lock_mu);
-      g_room_on = g_host_word_at && t - g_host_word_at < 3000 && g_host_word_on;
+      int32_t r = round_of(g);
+      if (g_host_word_at && t - g_host_word_at < 3000) g_room_on = g_host_word_on, g_room_round = r;
+      else g_room_on = g_room_on && r == g_room_round && adventure_round(r);
     }
     dcp::net::rudp::side_broadcast(b, sizeof b);
   }
@@ -578,10 +628,18 @@ uint32_t group_in_view(uint32_t grp) {
   int32_t id = rd<int32_t>(grp + 0x16c);
   if (find_group(id)) return 1;  // started this frame already (should not be waiting again)
   if (!is_host()) {
-    if (!host_heard(g)) return r;  // host without the feature: the game's own rule
+    if (!host_heard(g)) {
+      // Not listed for this stage yet (we loaded first, the host is still loading): wait for it
+      // rather than start a guest-only group with the game's two-sided lease that no host list ends.
+      // Then the game's rule.
+      if (!host_known(g) && now_ms() - g_stage_since_ms < 10000) return 0;
+      return r;  // host without a lock running: the game's own rule
+    }
     int8_t dir = 0;
     if (!host_runs(id, &dir)) return 0;
-    g_groups.push_back({grp, id, dir});
+    Group x{grp, id, dir};
+    group_range(grp, x.lo, x.hi);  // used if this machine becomes the host
+    g_groups.push_back(x);
     lock_log("start (host)", id, dir);
     return 1;
   }
@@ -626,7 +684,7 @@ uint32_t group_in_view(uint32_t grp) {
 // runs it.
 uint32_t group_count(uint32_t grp) {
   uint32_t g = gs();
-  if (g && g_sys && gate(g) && !is_host() && host_runs(rd<int32_t>(grp + 0x16c))) return 0x7fffffff;
+  if (g && g_sys && gate(g) && !is_host() && host_heard(g) && host_runs(rd<int32_t>(grp + 0x16c))) return 0x7fffffff;
   return gcall(kCount, {grp});
 }
 
@@ -713,6 +771,14 @@ struct BlSite {
 BlSite kInViewSite{0x812f335e, 0x812f2d62}, kCountSite{0x812f32ac, 0x812f3002},
     kLeaseASite{0x812f32fe, 0x8101616a}, kLeaseBSite{0x812f3306, 0x81016176}, kClampASite{0x81099af0, 0x81012f50},
     kClampBSite{0x81099b58, 0x81012f50};
+// Camera post-update: adds r0,r4,#0 ; bl 0x81289be2 ; adds r0,r4,#0 ; bl 0x81289da0 ; adds r0,r4,#0 (from 0x8128a280;
+// both targets are in the same block of code, so the bytes are the same wherever the block sits).
+uint32_t kPostSite = 0x8128a282, kPostFn = 0x81289be2;
+constexpr uint8_t kPostBytes[] = {0x20, 0x1c, 0xff, 0xf7, 0xae, 0xfc, 0x20, 0x1c, 0xff, 0xf7, 0x8a, 0xfd, 0x20, 0x1c};
+// 0x81289be2: push {r4-r7,lr} ; sub sp,#0x34 ; movw/movt r7 ; ldr r1,[r7] ; str r1,[sp,#0x2c] ; adds r4,r0,#0 ;
+// ldr r1,[r4] ; ldr r1,[r1,#0x60] ; blx r1 ; ldr.w r5,[r4,#0x1a4]
+constexpr uint8_t kPostFnBytes[] = {0xf0, 0xb5, 0x8d, 0xb0, 0x48, 0xf6, 0xec, 0x07, 0xc8, 0xf2, 0x50, 0x17, 0x39, 0x68,
+                                    0x0b, 0x91, 0x04, 0x1c, 0x21, 0x68, 0x09, 0x6e, 0x88, 0x47, 0xd4, 0xf8, 0xa4, 0x51};
 uint32_t kCave = 0x81772880, kCaveEnd = 0x81773000;  // region::own_camera_cave() on install  // after skip_offers' 0x81772700..0x81772880
 
 bool bl_at(const Memory& mem, uint32_t site, uint32_t target) {
@@ -733,6 +799,7 @@ void own_camera_install(Memory& mem) {
   if (const char* n = std::getenv("DCP_OWN_CAMERA_LOG")) g_log_n = std::strtoull(n, nullptr, 10);
   if (const char* n = std::getenv("DCP_OWN_CAMERA_RXLOG")) g_rxlog = std::atoi(n);
   uint32_t local_fn = 0x810294fc;
+  const uint32_t send6_us = kSend6;
   if (!region::remap({&kGameSys, &kNetMask, &kIsHost, &kCount, &kInView, &kSetLimitA, &kSetLimitB, &kLeaseOn,
                       &kBaseXFn, &kCamCallers[0], &kCamCallers[1], &kCamCallers[2], &kGetter, &kPbSite, &kAiSite,
                       &kRx, &kRxCont, &kSendA[0], &kSendA[1], &kSendA[2], &kSend5, &kSend6, &kInViewSite.site,
@@ -741,6 +808,14 @@ void own_camera_install(Memory& mem) {
                       &kClampASite.target, &kClampBSite.site, &kClampBSite.target, &local_fn},
                      "own_camera"))
     return;
+  // The post-update site is not in the Asian table: it follows SendDiffs in the same block, so it moves with
+  // kSend6; the bytes below decide. Without it the ticks run from the player hooks only, as before.
+  kPostSite += kSend6 - send6_us, kPostFn += kSend6 - send6_us;
+  const bool post_ok = same(mem, kPostSite - 2, kPostBytes, sizeof kPostBytes) && bl_at(mem, kPostSite, kPostFn) &&
+                       same(mem, kPostFn, kPostFnBytes, sizeof kPostFnBytes);
+  if (!post_ok)
+    std::fprintf(stderr, "own_camera: camera post-update site not found at 0x%08x; no ticks during camera events\n",
+                 kPostSite);
   const region::Range cave = region::own_camera_cave();
   kCave = cave.lo, kCaveEnd = cave.hi;
   bool ok = bl_at(mem, kPbSite, kGetter) && bl_at(mem, kAiSite, kGetter) && same(mem, kRx, kRxBytes, sizeof kRxBytes);
@@ -780,14 +855,15 @@ void own_camera_install(Memory& mem) {
                   {"own_camera rx", hook_rx},       {"own_camera local apply", hook_local},
                   {"own_camera in view", hook_in_view}, {"own_camera count", hook_count},
                   {"own_camera SetLimitA", hook_lease_a}, {"own_camera SetLimitB", hook_lease_b},
-                  {"own_camera move clamp", hook_clamp}};
-  enum { S_PB, S_AI, S_RX, S_LOCAL, S_INVIEW, S_COUNT, S_LEASE_A, S_LEASE_B, S_CLAMP, S_N };
+                  {"own_camera move clamp", hook_clamp}, {"own_camera post-update", hook_post}};
+  enum { S_PB, S_AI, S_RX, S_LOCAL, S_INVIEW, S_COUNT, S_LEASE_A, S_LEASE_B, S_CLAMP, S_POST, S_N };
   for (int i = 0; i < S_N; ++i) stubs[i].at = kCave + 8 * uint32_t(i);
   const uint32_t relays = kCave + 8 * S_N;
 
   Thumb t{relays};
   size_t unhooked = t.label(), rx = t.label(), keep = t.label(), ret0 = t.label();
   size_t send_a = t.label(), send_5 = t.label(), send_6 = t.label(), common = t.label(), done = t.label();
+  size_t post = t.label();
   t.bind(unhooked);  // OnObjectCommand without the hook (local apply)
   t.h(0xb510);  // push {r4, lr}
   t.branch(Thumb::kCbz, ret0, 1);
@@ -826,6 +902,15 @@ void own_camera_install(Memory& mem) {
   t.bind(done);
   t.h(0x1c30);  // adds r0, r6, #0
   t.h(0xbd70);  // pop {r4, r5, r6, pc}
+  t.bind(post);  // camera post-update: ticks, then the replaced call (returns to the site)
+  if (post_ok) {
+    t.h(0xb510);  // push {r4, lr}
+    t.h(0x1c04);  // adds r4, r0, #0      camera
+    t.blx(stubs[S_POST].at);
+    t.h(0x1c20);  // adds r0, r4, #0
+    t.h(0xe8bd), t.h(0x4010);  // pop.w {r4, lr}
+    t.far(kPostFn, false);  // b.w 0x81289be2
+  }
   if (!t.finish() || t.here() > kCaveEnd) {
     std::fprintf(stderr, "own_camera: stub assembly failed; not installed\n");
     return;
@@ -859,6 +944,7 @@ void own_camera_install(Memory& mem) {
   blx_to(kLeaseBSite.site, stubs[S_LEASE_B].at);
   blx_to(kClampASite.site, stubs[S_CLAMP].at);
   blx_to(kClampBSite.site, stubs[S_CLAMP].at);
+  if (post_ok) bl_to(kPostSite, t.addr(post), true);
   if (!enc_ok) {
     std::fprintf(stderr, "own_camera: a site is out of branch range; not installed\n");
     return;

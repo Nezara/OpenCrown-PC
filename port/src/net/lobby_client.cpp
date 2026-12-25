@@ -41,7 +41,7 @@ struct LobbyClient::Impl {
     std::string url;
     Dialect dialect = Dialect::OpenCrown;
     std::mutex mu;
-    std::deque<std::string> bin_out;       // saulob: binary frames waiting for the socket
+    std::deque<std::string> bin_out;       // relay: binary frames waiting for the socket
     Clock::time_point hold_until{};        // non-urgent requests wait until then (hold_traffic)
     std::atomic<bool> quit{false};         // shut_down()
     std::mutex hmu;                        // guards on_binary
@@ -160,7 +160,7 @@ struct LobbyClient::Impl {
                     else
                         std::snprintf(why, sizeof why, "close");
                     return why;
-                } else if (op == ws::kBinary && saulob) {  // relay 'DR' frame (net/dn_peers.h)
+                } else if (op == ws::kBinary) {  // relay frame: 'DR' (saulob, net/dn_peers.h) or 'DCR' (net/relay.h)
                     std::function<void(const uint8_t*, size_t)> fn;
                     {
                         std::lock_guard<std::mutex> lk(hmu);
@@ -299,7 +299,7 @@ void LobbyClient::set_binary_handler(std::function<void(const uint8_t*, size_t)>
 }
 
 bool LobbyClient::send_binary(const uint8_t* p, size_t n) {
-    if (d_->dialect != Dialect::Saulob || !p || !n) return false;
+    if (!p || !n) return false;
     std::lock_guard<std::mutex> lk(d_->mu);
     if (!d_->up || d_->paused || d_->dead || d_->bin_out.size() >= kBinaryQueue) return false;
     d_->bin_out.emplace_back(reinterpret_cast<const char*>(p), n);

@@ -83,6 +83,7 @@ void NetBind(Cpu& c) {
   if (!addr || len < 16 || !c.mem().valid(addr, 16)) return ret(c, net_error(NET_EINVAL));
   uint16_t port = bswap16(c.mem().read<uint16_t>(addr + 2)), vport = bswap16(c.mem().read<uint16_t>(addr + 8));
   if (const char* e = std::getenv("DCP_NET_PORT"); e && *e) port = uint16_t(std::atoi(e));
+  else if (uint16_t o = dcp::net::port_override()) port = o;
   int32_t r = rudp::socket_bind(s, port, vport);
   if (r != 0 && port) {  // taken (a second instance on this PC): any free port; the lobby gets the real one
     HLE_NOTE("sceNetBind: UDP port %u is taken, binding any free port\n", port);

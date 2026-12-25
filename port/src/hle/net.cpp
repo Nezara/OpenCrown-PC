@@ -70,6 +70,7 @@ DCP_SYSV int32_t sceNetBind(int32_t s, const uint8_t* addr, uint32_t len) {
     std::memcpy(&vport, addr + 8, 2);
     port = bswap16(port), vport = bswap16(vport);
     if (const char* e = std::getenv("DCP_NET_PORT"); e && *e) port = uint16_t(std::atoi(e));
+    else if (uint16_t o = net::port_override()) port = o;
     int32_t r = rudp::socket_bind(s, port, vport);
     std::fprintf(stderr, "HLE sceNetBind(%d, port %u, vport %u) -> %s, UDP port %u\n", s, port, vport,
                  r == 0 ? "ok" : "FAILED", rudp::socket_port(s));

@@ -63,6 +63,10 @@ int32_t socket_bind(int32_t socket, uint16_t port_host, uint16_t vport);  // cre
 int32_t socket_close(int32_t socket);
 uint16_t socket_port(int32_t socket);  // actual local UDP port (host order), 0 if unbound
 int open_socket_count();               // sockets with a live carrier (diagnostics: offline play opens none)
+// Moves the live P2P socket to another local UDP port (new carrier, new UPnP mapping and STUN query). Only while it
+// has no connection. False if it has one, there is no socket, or the port could not be taken (the old one is kept).
+bool rebind_idle(uint16_t new_port);
+int32_t bound_socket();                // id of that socket, -1 if none (a new room binds a new one)
 uint16_t bound_port();                 // local UDP port of the first live P2P socket (host order), 0 if none
 void log_stats(const char* tag);       // one stderr line per context (message / byte counters)
 // STUN result of the first live P2P socket (started at bind unless $DCP_STUN=0; net.md 11). Idle if no socket.

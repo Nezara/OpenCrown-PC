@@ -26,6 +26,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -176,7 +177,6 @@ public:
     ~DnCarrier() override {
         stop_ = true;
         if (thread_.joinable()) thread_.join();
-        if (resolver_.joinable()) resolver_.join();
         {
             std::lock_guard<std::mutex> lk(inbox_->mu);
             inbox_->dead = true;
@@ -265,27 +265,25 @@ public:
     void start_stun(const std::vector<std::string>& servers) override {
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (stun_.st == StunState::Running || resolver_.joinable()) return;
+            if (stun_.st == StunState::Running || resolving_) return;
             stun_ = Stun{};
             stun_.st = servers.empty() ? StunState::Failed : StunState::Running;
             if (servers.empty()) return;
+            resolving_ = std::make_shared<Resolving>();
         }
-        resolver_ = std::thread([this, servers] {
+        // Detached, results through a shared box: a slow DNS server must not hold up the socket close.
+        std::thread([box = resolving_, servers] {
             std::vector<std::pair<uint32_t, uint16_t>> t;
             std::vector<std::string> names;
             for (auto& s : servers) {
                 uint32_t ip;
                 uint16_t port;
-                if (stop_) return;
                 if (stun::resolve(s, &ip, &port)) t.push_back({ip, port}), names.push_back(s);
                 else std::fprintf(stderr, "STUN cannot resolve %s\n", s.c_str());
             }
-            std::lock_guard<std::mutex> lk(mu_);
-            stun_.targets = std::move(t);
-            stun_.names = std::move(names);
-            stun_.resolved = true;
-            if (stun_.targets.empty()) stun_.st = StunState::Failed;
-        });
+            std::lock_guard<std::mutex> lk(box->mu);
+            box->targets = std::move(t), box->names = std::move(names), box->done = true;
+        }).detach();
     }
     StunState stun_result(uint32_t* ip_be, uint16_t* port_be) override {
         std::lock_guard<std::mutex> lk(mu_);
@@ -764,6 +762,7 @@ private:
         uint16_t port = 0;
     };
     void stun_tick(uint64_t t) {
+        stun_take_names();
         if (stun_.st != StunState::Running || !stun_.resolved) return;
         if (stun_.server_start && t - stun_.server_start >= kStunPerServerMs) {
             std::fprintf(stderr, "STUN no answer from server %zu\n", stun_.idx);
@@ -908,7 +907,21 @@ private:
     ConnId next_id_ = 1;
     std::atomic<bool> stop_{false};
     std::thread thread_;
-    std::thread resolver_;
+    struct Resolving {  // shared with the (detached) DNS thread
+        std::mutex mu;
+        bool done = false;
+        std::vector<std::pair<uint32_t, uint16_t>> targets;
+        std::vector<std::string> names;
+    };
+    std::shared_ptr<Resolving> resolving_;
+    void stun_take_names() {  // I/O thread, mu_ held
+        if (!resolving_ || stun_.resolved) return;
+        std::lock_guard<std::mutex> lk(resolving_->mu);
+        if (!resolving_->done) return;
+        stun_.targets = std::move(resolving_->targets), stun_.names = std::move(resolving_->names);
+        stun_.resolved = true;
+        if (stun_.targets.empty()) stun_.st = StunState::Failed;
+    }
     Stun stun_;
 };
 

@@ -108,6 +108,23 @@ void on_call(CONTEXT* c, const char* name) {  // function entry: [rsp] = return 
     l.out();
 }
 
+// Same call, same arguments, over and over (the host's QueueCloseRoom every ~24 vblanks between rooms):
+// printed once, then at most once per 600 vblanks with the count.
+void on_call_repeating(CONTEXT* c, const char* name) {
+    static uint64_t key = 0, last_v = 0;
+    static int skipped = 0;
+    uint64_t k = rd<uint64_t>(c->Rsp, 0) ^ c->Rdi * 31 ^ c->Rsi * 131;
+    if (k == key && vb() - last_v < 600) { ++skipped; return; }
+    Line l;
+    l.head(name);
+    if (skipped) l.f(" (x%d more since the last line)", skipped);
+    key = k, last_v = vb(), skipped = 0;
+    l.addr("ret", rd<uint64_t>(c->Rsp, 0));
+    l.f(" rdi=%llx rsi=%llx", (unsigned long long)c->Rdi, (unsigned long long)c->Rsi);
+    l.state();
+    l.out();
+}
+
 bool changed(uint64_t obj, uint64_t site, uint64_t key);
 void on_slots(CONTEXT* c, const char* name) {  // a06c0(sys, localSlot, bytes[4]); per-frame caller a0455 deduped
     uint64_t ret = rd<uint64_t>(c->Rsp, 0), p = c->Rdi;
@@ -218,6 +235,32 @@ void on_gs_connect(CONTEXT* c, const char* name) {  // 28330(gameserver task): p
 // target slot, +0x13 sender slot); [rbp-0x58] bit 0 = drop (generation / not-online-and-not-0x3e9..0x3ed / player
 // mismatch); dl = object 0 (NetCtrl command -> a1710); r12 = sys. NetCtrl and Act-level commands are always logged,
 // object commands only when dropped.
+// Accepted NetCtrl heartbeats (ids 0x3f7 / 0x3f8, two per player about every 30 vblanks) are counted per sender slot
+// instead of printed: they filled the whole bug-report tail (reports 41-48). One line per 300-vblank window when the
+// set of silent slots changes, else one a minute; a slot at 0 while others count = no messages from that player.
+int g_hb[8] = {}, g_hb_last_mask = -1;
+uint64_t g_hb_start = 0, g_hb_last_print = 0;
+void heartbeat(uint8_t sender, const char* name) {
+    uint64_t v = vb();
+    if (!g_hb_start) g_hb_start = v;
+    if (v - g_hb_start >= 300) {
+        int mask = 0;
+        for (int i = 0; i < 4; ++i) mask |= (g_hb[i] ? 1 : 0) << i;
+        if (mask != g_hb_last_mask || v - g_hb_last_print >= 3600) {
+            Line l;
+            l.head(name);
+            l.f(" heartbeats in %llu vblanks from slot 0/1/2/3: %d %d %d %d", (unsigned long long)(v - g_hb_start),
+                g_hb[0], g_hb[1], g_hb[2], g_hb[3]);
+            l.state();
+            l.out();
+            g_hb_last_mask = mask, g_hb_last_print = v;
+        }
+        std::memset(g_hb, 0, sizeof g_hb);
+        g_hb_start = v;
+    }
+    if (sender < 8) ++g_hb[sender];
+}
+
 int g_rx_lines = 0, g_rx_obj = 0;
 void on_rx(CONTEXT* c, const char* name) {
     uint64_t h = c->Rbp - 0x48, p = c->R12;
@@ -226,6 +269,11 @@ void on_rx(CONTEXT* c, const char* name) {
     bool for_me = slot < 8 && (dest >> slot) & 1;
     bool netctrl = c->Rdx & 0xff;
     uint16_t obj = rd<uint16_t>(h + 0xa);
+    uint16_t id = rd<uint16_t>(h + 8);
+    if (netctrl && !drop && for_me && (id == 0x3f7 || id == 0x3f8)) {
+        if (id == 0x3f7) heartbeat(rd<uint8_t>(h + 0x13), name);
+        return;
+    }
     const char* kind = netctrl ? "netctrl" : obj == 0xffff ? "scene" : "object";
     if (!netctrl && obj != 0xffff && !drop && for_me) return;
     if (!netctrl && obj != 0xffff && ++g_rx_obj > 300) return;
@@ -298,7 +346,7 @@ Site g_sites[] = {
     {0x9c6c0, PUSH_RBP, on_call, "GoOffline(9c6c0)"},
     {0x9c5b0, 7, {0x48, 0x8d, 0x05, 0x69, 0x95, 0xb7, 0x00}, on_call, "HostBitOn(9c5b0)", true},
     {0x9c5d0, 7, {0x48, 0x8d, 0x05, 0x49, 0x95, 0xb7, 0x00}, on_call, "HostBitOff(9c5d0)", true},
-    {0xbad20, PUSH_RBP, on_call, "QueueCloseRoom(bad20)"},
+    {0xbad20, PUSH_RBP, on_call_repeating, "QueueCloseRoom(bad20)"},
     {0x9b8f0, PUSH_RBP, on_call, "DcNetDropPeer(9b8f0)"},
     {0xa2ce0, PUSH_RBP, on_call, "KickSlot(a2ce0)"},
     {0xa06c0, PUSH_RBP, on_slots, "ApplyConnectedSlots(a06c0)"},
@@ -351,7 +399,8 @@ void write_byte(uint8_t* at, uint8_t v) {
 
 // Watcher: state fields polled every 2 ms, printed on change (catches mode changes made without any hooked call).
 DWORD WINAPI watcher(void*) {
-    uint64_t last[4] = {~0ull, ~0ull, ~0ull, ~0ull};
+    uint64_t last[4] = {~0ull, ~0ull, ~0ull, ~0ull}, prev[4] = {~0ull, ~0ull, ~0ull, ~0ull};
+    int flips = 0;
     for (;;) {
         Sleep(2);
         uint64_t a = act(), p = psys(), pl = plat();
@@ -372,8 +421,16 @@ DWORD WINAPI watcher(void*) {
                 (mt ? uint64_t(rd<uint8_t>(mt + 0x5b)) << 40 : 0),
         };
         if (k[0] == last[0] && k[1] == last[1] && k[2] == last[2] && k[3] == last[3]) continue;
+        // A state flipping back and forth (the host's matching task m0 <-> m9 every ~24 vblanks between rooms) is
+        // counted, not printed: it filled half of a host's log.
+        // Only flips of the dcnet / matching word: an act, platform or slot-table change always prints.
+        bool back = std::memcmp(k, prev, sizeof k) == 0 && std::memcmp(k, last, 3 * sizeof k[0]) == 0;
+        std::memcpy(prev, last, sizeof prev);
+        std::memcpy(last, k, sizeof last);
+        if (back) { ++flips; continue; }
         Line l;
         l.head("STATE");
+        if (flips) l.f(" (after %d flips between the two previous states)", flips), flips = 0;
         if (a)
             l.f(" act m%d.%d.%d kind %d sub %d round %d town-picked %d ec 0x%x", rd<uint8_t>(a + 0x5b), rd<uint8_t>(a + 0x5c),
                 rd<uint8_t>(a + 0x5d), rd<int32_t>(a + 0xe8), rd<uint8_t>(a + 0xf0), rd<uint8_t>(a + 0x108),
@@ -386,7 +443,6 @@ DWORD WINAPI watcher(void*) {
         if (dn) l.f(" | dcnet 0x%x edc %d", rd<uint32_t>(dn + 0x210), rd<uint8_t>(dn + 0xedc));
         if (mt) l.f(" | matching m%d", rd<uint8_t>(mt + 0x5b));
         l.out();
-        std::memcpy(last, k, sizeof last);
     }
     return 0;
 }

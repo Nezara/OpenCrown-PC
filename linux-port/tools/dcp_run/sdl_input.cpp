@@ -4,6 +4,8 @@
 //
 // Keyboard/mouse bindings come from input.ini (see dcp::kInputDefaults in tools/common/input_defaults.h for names and format). Fairy mode (hold "fairy" or
 // press "fairy_toggle") turns mouse motion into touchpad finger motion; "fairy_tap" is the touchpad click there.
+// input.ini "playerN" lines (launcher: Player controllers) give a player a fixed controller, the keyboard or nothing
+// instead (tools/common/pad_assign.h).
 // Touch screen (touch_screen = on): the fairy flies to the touched point (closed loop on the game's cursor position,
 // touch_math.h), a tap also interacts. touch_as_mouse: gamescope's left-click touch emulation counts as such a
 // finger. mouse_attacks = off (Steam Deck default):
@@ -27,6 +29,7 @@
 #include <vector>
 
 #include "../common/input_defaults.h"
+#include "../common/pad_assign.h"
 #include "../common/steam_pads.h"
 #include "hle/input.h"
 #include "render/capture.h"
@@ -46,6 +49,9 @@ const std::pair<const char*, uint32_t> kButtonActions[] = {
     {"l2", kL2}, {"r2", kR2}, {"l3", kL3}, {"r3", kR3}, {"options", kOptions}, {"touchpad", kTouchpad},
     {"dpad_up", kUp}, {"dpad_down", kDown}, {"dpad_left", kLeft}, {"dpad_right", kRight},
 };
+
+namespace pa = dcp::padassign;
+pa::Choice g_players[pa::kPlayers];  // input.ini player1..player4
 
 float g_fairy_speed = 1.0f;  // touchpad units per window pixel of mouse motion, x (1920 / window width)
 bool g_touch_screen = true, g_deck_trackpads = true;
@@ -99,6 +105,10 @@ std::map<std::string, std::vector<Bind>> parse(const std::string& text, const st
                 dcp::touch::parse_tri(trim(line.substr(eq + 1)).c_str());
             continue;
         }
+        if (int slot; pa::is_player_key(action, &slot)) {
+            g_players[slot] = pa::parse_choice(trim(line.substr(eq + 1)));
+            continue;
+        }
         auto& v = out[action];
         v.clear();
         std::istringstream vals(line.substr(eq + 1));
@@ -141,8 +151,8 @@ public:
             s.touch_num = o.touch_num;
             for (int i = 0; i < 2; ++i) s.tx[i] = o.tx[i], s.ty[i] = o.ty[i], s.tid[i] = o.tid[i];
         }
+        if (pad == map_.keyboard) lift_seen_ = lift_;  // the game has read a lifted-finger state: re-centring may proceed
         if (pad != 0) return s;
-        lift_seen_ = lift_;  // the game has read a lifted-finger state: re-centring may proceed
         if (touch_.active()) {  // touch screen: overrides the other finger sources for this read
             float cx = 0, cy = 0;
             uint32_t seq = dcp::render::fairy_cursor(&cx, &cy);
@@ -159,7 +169,7 @@ public:
     }
     bool present(int pad) override {
         std::lock_guard<std::mutex> lk(mu_);
-        return pad == 0 || (pad > 0 && pad < 4 && pad < int(pads_.size()));
+        return pad == 0 || (pad > 0 && pad < 4 && (map_.pad[pad] || map_.keyboard == pad));
     }
     void set_vibration(int pad, uint8_t large, uint8_t small) override {
         std::lock_guard<std::mutex> lk(mu_);
@@ -216,22 +226,24 @@ public:
             finger_ = false;
             return;
         }
-        std::vector<SDL_Gamepad*> pads;
+        Map map;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            pads = pads_;
+            map = map_;
         }
-        for (size_t i = 0; i < pads.size() && i < 4; ++i) read_gamepad(pads[i], &s[i]);
-        read_kbm(win, &s[0]);
+        for (int i = 0; i < 4; ++i)
+            if (map.pad[i]) read_gamepad(map.pad[i], &s[i]);
+        read_kbm(win, &s[map.keyboard]);
         std::lock_guard<std::mutex> lk(mu_);
         for (int i = 0; i < 4; ++i) snap_[i] = s[i];
-        for (size_t i = 0; i < pads.size() && i < 4; ++i) {
+        for (int i = 0; i < 4; ++i) {
+            if (!map.pad[i]) continue;
             if (rumble_[i].dirty) {
-                SDL_RumbleGamepad(pads[i], uint16_t(rumble_[i].large * 257), uint16_t(rumble_[i].small * 257), 1000);
+                SDL_RumbleGamepad(map.pad[i], uint16_t(rumble_[i].large * 257), uint16_t(rumble_[i].small * 257), 1000);
                 rumble_[i].dirty = false;
             }
             if (led_[i].dirty) {
-                SDL_SetGamepadLED(pads[i], led_[i].r, led_[i].g, led_[i].b);
+                SDL_SetGamepadLED(map.pad[i], led_[i].r, led_[i].g, led_[i].b);
                 led_[i].dirty = false;
             }
         }
@@ -267,13 +279,47 @@ private:
         int n = 0;
         SDL_JoystickID* ids = SDL_GetGamepads(&n);
         std::vector<SDL_Gamepad*> pads;
-        for (int i = 0; i < n && pads.size() < 4; ++i) {
+        std::vector<pa::Device> devs;
+        const bool chosen = !pa::all_auto(g_players);  // all Auto: the first 4 only, as before
+        for (int i = 0; i < n && pads.size() < (chosen ? 16u : 4u); ++i) {
             SDL_Gamepad* g = SDL_GetGamepadFromID(ids[i]);
             if (!g) g = SDL_OpenGamepad(ids[i]);
-            if (g) pads.push_back(g);
+            if (!g) continue;
+            char guid[33] = {};
+            SDL_GUIDToString(SDL_GetGamepadGUIDForID(ids[i]), guid, sizeof guid);
+            const char* name = SDL_GetGamepadName(g);
+            pads.push_back(g);
+            devs.push_back({guid, SDL_GetGamepadVendor(g), SDL_GetGamepadProduct(g), name ? name : "Controller"});
         }
         SDL_free(ids);
-        steam_pad_ = !pads.empty() && dcp::touch::is_steam_virtual_pad(SDL_GetGamepadVendor(pads[0]), SDL_GetGamepadProduct(pads[0]));        std::lock_guard<std::mutex> lk(mu_);
+        int held[pa::kPlayers];  // who has been using what: one controller dropping out moves nobody else's
+        for (int i = 0; i < pa::kPlayers; ++i) {
+            held[i] = -1;
+            for (size_t d = 0; d < pads.size(); ++d)
+                if (map_.pad[i] == pads[d]) held[i] = int(d);
+        }
+        const pa::Slots slots = pa::resolve(g_players, devs, chosen ? held : nullptr);  // all Auto: the old rule
+        Map map;
+        map.keyboard = slots.keyboard;
+        for (int i = 0; i < 4; ++i) map.pad[i] = slots.pad[i] >= 0 ? pads[slots.pad[i]] : nullptr;
+        // The trackpad mouse belongs to the Steam pad only when the keyboard/mouse player has that pad.
+        SDL_Gamepad* kb_pad = map.pad[map.keyboard];
+        steam_pad_ = kb_pad && dcp::touch::is_steam_virtual_pad(SDL_GetGamepadVendor(kb_pad), SDL_GetGamepadProduct(kb_pad));
+        std::lock_guard<std::mutex> lk(mu_);
+        const bool remapped = map.keyboard != map_.keyboard || std::memcmp(map.pad, map_.pad, sizeof map.pad) != 0;
+        map_ = map;
+        if (chosen && (remapped || first_scan_)) {
+            for (int i = 0; i < 4; ++i) {
+                if (slots.missing[i])
+                    std::fprintf(stderr, "input: player %d: saved controller \"%s\" is not connected, using Auto\n", i + 1,
+                                 g_players[i].name.c_str());
+                const char* pad = slots.pad[i] >= 0 ? devs[slots.pad[i]].name.c_str() : nullptr;
+                const bool kb = slots.keyboard == i;
+                std::fprintf(stderr, "input: player %d = %s%s%s\n", i + 1, kb ? "keyboard + mouse" : "",
+                             kb && pad ? " + " : "", pad ? pad : kb ? "" : "no controller");
+            }
+        }
+        first_scan_ = false;
         if (pads.size() != pads_.size()) {
             std::fprintf(stderr, "input: %zu gamepad(s)\n", pads.size());
             for (SDL_Gamepad* g : pads) {
@@ -447,7 +493,7 @@ private:
     std::map<std::string, std::vector<Bind>> binds_;
     std::unique_ptr<dcp::hle::InputSource> base_;  // scripted source under DCP_TOUCH_TEST, else null
     DeviceTracker dev_{!SDL_HasGamepad() && !on_steam_deck()};  // start on KB/M unless a gamepad is plugged in / Deck
-    bool steam_pad_ = false;  // slot 0 is Steam's virtual gamepad (main thread)
+    bool steam_pad_ = false;  // the keyboard/mouse player's pad is Steam's virtual gamepad (main thread)
     // touch screen (guarded by mu_)
     dcp::touch::TouchLoop touch_;
     bool finger_down_ = false;
@@ -467,7 +513,13 @@ private:
     float fx_ = 0, fy_ = 0;
     uint8_t finger_id_ = 0;
     std::mutex mu_;
-    std::vector<SDL_Gamepad*> pads_;
+    struct Map {  // who uses what (pad_assign.h resolve); guarded by mu_
+        SDL_Gamepad* pad[4] = {};
+        int keyboard = 0;
+    };
+    Map map_;
+    bool first_scan_ = true;
+    std::vector<SDL_Gamepad*> pads_;  // every open controller, SDL order
     dcp::hle::PadState snap_[4];
     Rumble rumble_[4];
     const bool rumble_on_ = [] { const char* r = std::getenv("DCP_RUMBLE"); return !r || std::strcmp(r, "0") != 0; }();

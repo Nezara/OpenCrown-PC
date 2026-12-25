@@ -27,6 +27,7 @@
 #include "net/lobby_client.h"
 #include "net/lobby_server.h"
 #include "net/online_check.h"
+#include "net/relay.h"
 #include "net/saulob_dialect.h"
 #include "net/ws.h"
 
@@ -40,6 +41,7 @@ struct TestClient {
     ws::Conn s;
     ws::Reader rd;
     std::vector<Json> inbox;
+    std::vector<std::string> bins;  // binary messages (relay frames)
     int rid = 1;
     explicit TestClient(const std::string& url) {
         std::string err;
@@ -65,6 +67,7 @@ struct TestClient {
             while (rd.next(&op, &p)) {
                 Json j;
                 if (op == ws::kText && Json::parse(p, &j)) inbox.push_back(j);
+                else if (op == ws::kBinary) bins.push_back(p);
             }
         }
     }
@@ -184,6 +187,122 @@ static void test_chat(const std::string& url) {
     chat::set_muted(77, "Pest", false);
     CHECK(!chat::muted(77));
     std::remove(path.c_str());
+}
+
+// Relay op (lobby_protocol.md 4.7, net/relay.h): offered in the hello reply and marked in signals only for clients that
+// asked; frames go between relay-capable seats of one room, stamped with the sending seat. An old client (no "relay")
+// sees byte-for-byte the replies it always got and never a frame. has_relay = false: an older lobby (offers nothing).
+static void test_relay(const std::string& url, bool has_relay) {
+    auto hello = [&](TestClient& t, const char* name, uint16_t port, bool asks) {
+        Json h;
+        h["proto"] = kLobbyProtocol, h["version"] = kGameNetVersion, h["name"] = name, h["account_id"] = "0";
+        h["udp_port"] = port;
+        if (asks) h["relay"] = 1;
+        return t.reply(t.send("hello", h));
+    };
+    TestClient ca(url), cb(url), cc(url);
+    Json ra = hello(ca, "RelayA", 40301, true), rb = hello(cb, "RelayB", 40302, true), rc = hello(cc, "RelayOld", 40303, false);
+    CHECK(ra.get("err").as_int(-1) == 0 && rc.get("err").as_int(-1) == 0);
+    const Json& caps = ra.get("relay");
+    if (has_relay)
+        CHECK(caps.get("v").as_int() == 1 && caps.get("batch_ms").as_int() == 33 &&
+              caps.get("bytes_per_s").as_int() == 131072 && caps.get("max_frame").as_int() == 16384);
+    else
+        CHECK(!ra.has("relay"));
+    CHECK(!rc.has("relay"));
+    Json cr;
+    cr["world_id"] = 1, cr["max_slot"] = 4, cr["flag_attr"] = 0;
+    cr["int_attrs"] = Json::array(), cr["bin_internal"] = Json::array(), cr["bin_external"] = Json::array();
+    cr["member_bin_internal"] = Json::array();
+    Json room = ca.reply(ca.send("create_room", cr)).get("room");
+    Json jr;
+    jr["room_id"] = room.get("room_id");
+    CHECK(cb.reply(cb.send("join", jr)).get("member_id").as_int() == 0x20);
+    CHECK(cc.reply(cc.send("join", jr)).get("member_id").as_int() == 0x30);
+    std::map<int, Json> sig_a, sig_b, sig_c;  // member -> signal seen by that client
+    for (int i = 0; i < 2; ++i) {
+        Json e = ca.event("signal");
+        sig_a[int(e.get("member_id").as_int())] = e;
+        e = cb.event("signal");
+        sig_b[int(e.get("member_id").as_int())] = e;
+        e = cc.event("signal");
+        sig_c[int(e.get("member_id").as_int())] = e;
+    }
+    CHECK(sig_a.count(0x20) && sig_a.count(0x30) && sig_b.count(0x10) && sig_c.count(0x10) && sig_c.count(0x20));
+    CHECK(sig_a[0x20].get("relay").as_int(0) == (has_relay ? 1 : 0) && sig_b[0x10].get("relay").as_int(0) == (has_relay ? 1 : 0));
+    CHECK(!sig_a[0x30].has("relay") && !sig_c[0x10].has("relay") && !sig_c[0x20].has("relay"));
+    // a -> b (and to the old client, to itself, to an empty seat: all dropped by the lobby)
+    std::vector<uint8_t> f;
+    relay::begin_frame(&f);
+    const uint8_t d1[5] = {'D', 'C', 1, 3, 9}, d2[2] = {7, 7};
+    relay::add_record(&f, 0x20, d1, 5);
+    relay::add_record(&f, 0x30, d1, 5);
+    relay::add_record(&f, 0x10, d1, 5);
+    relay::add_record(&f, 0x40, d1, 5);
+    relay::add_record(&f, 0x20, d2, 2);
+    ca.s.send_all(ws::encode_frame(ws::kBinary, std::string(f.begin(), f.end()), true));
+    std::vector<uint8_t> bad = f;
+    bad.pop_back();
+    ca.s.send_all(ws::encode_frame(ws::kBinary, std::string(bad.begin(), bad.end()), true));
+    cc.s.send_all(ws::encode_frame(ws::kBinary, std::string(f.begin(), f.end()), true));  // old client: dropped
+    ca.pump(150), cb.pump(150), cc.pump(150);
+    if (has_relay) {
+        CHECK(cb.bins.size() == 1);
+        std::vector<std::pair<uint16_t, std::vector<uint8_t>>> got;
+        if (!cb.bins.empty())
+            CHECK(relay::parse_frame(reinterpret_cast<const uint8_t*>(cb.bins[0].data()), cb.bins[0].size(),
+                                     [&](uint16_t m, const uint8_t* d, size_t n) { got.push_back({m, {d, d + n}}); }));
+        CHECK(got.size() == 2 && got[0].first == 0x10 && got[0].second.size() == 5 && got[1].first == 0x10 &&
+              got[1].second == std::vector<uint8_t>(d2, d2 + 2));
+    } else {
+        CHECK(cb.bins.empty());
+    }
+    CHECK(ca.bins.empty() && cc.bins.empty());
+    // The game's LobbyClient (our dialect) sends and receives relay frames too.
+    if (has_relay) {
+        LobbyClient lc(url, Dialect::OpenCrown);
+        std::mutex mu;
+        std::vector<std::string> got;
+        lc.set_binary_handler([&](const uint8_t* p, size_t n) {
+            std::lock_guard<std::mutex> l(mu);
+            got.emplace_back(reinterpret_cast<const char*>(p), n);
+        });
+        Json h;
+        h["proto"] = kLobbyProtocol, h["version"] = kGameNetVersion, h["name"] = "RelayLC", h["account_id"] = "0";
+        h["udp_port"] = 40304, h["relay"] = 1;
+        uint32_t rh = lc.request("hello", h), rj = 0;
+        bool joined = false;
+        LobbyMessage m;
+        for (int i = 0; i < 300 && !joined; ++i) {
+            while (lc.poll(&m))
+                if (m.kind == LobbyMessage::Response && m.rid == rh) rj = lc.request("join", jr);
+                else if (m.kind == LobbyMessage::Response && m.rid == rj && rj) joined = m.err == 0;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(joined);
+        cb.inbox.clear(), cb.bins.clear();
+        std::vector<uint8_t> g;
+        relay::begin_frame(&g);
+        relay::add_record(&g, 0x40, d2, 2);
+        cb.s.send_all(ws::encode_frame(ws::kBinary, std::string(g.begin(), g.end()), true));
+        CHECK(lc.send_binary(g.data(), g.size()) == true);  // 0x40 -> 0x40: itself, dropped
+        std::vector<uint8_t> to_b;
+        relay::begin_frame(&to_b);
+        relay::add_record(&to_b, 0x20, d1, 5);
+        CHECK(lc.send_binary(to_b.data(), to_b.size()));
+        cb.pump(300);
+        for (int i = 0; i < 100; ++i) {
+            {
+                std::lock_guard<std::mutex> l(mu);
+                if (!got.empty()) break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        std::lock_guard<std::mutex> l(mu);
+        CHECK(got.size() == 1 && got[0].size() == 4 + 4 + 2 && uint8_t(got[0][4]) == 0x20);
+        CHECK(cb.bins.size() == 1 && cb.bins[0].size() == 4 + 4 + 5 && uint8_t(cb.bins[0][4]) == 0x40);
+    }
+    ca.close(), cb.close(), cc.close();
 }
 
 // Friends (lobby_protocol.md 4.1 / 4.2) between three verified accounts. Ids and secrets are random per run, so reruns
@@ -1057,6 +1176,17 @@ int main() {
 
     test_friends(url);
     test_chat(url);
+    test_relay(url, !std::getenv("DCP_LOBBY_TEST_NO_RELAY"));
+    if (srv) {  // an older lobby: no relay op at all
+        LobbyServerOptions o;
+        o.port = 0, o.relay = false, o.verbose = std::getenv("LOBBY_VERBOSE") != nullptr;
+        LobbyServer old(o);
+        std::atomic<bool> stop3{false};
+        std::thread th3([&] { old.run(&stop3); });
+        test_relay("ws://127.0.0.1:" + std::to_string(old.port()) + "/", false);
+        stop3 = true;
+        th3.join();
+    }
     test_bug_report(url);
     test_identity();
     {

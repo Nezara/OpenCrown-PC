@@ -46,8 +46,11 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--lan")) o.loopback_only = false;
         else if (!std::strcmp(argv[i], "--quiet")) o.verbose = false;
         else if (!std::strcmp(argv[i], "--grace") && i + 1 < argc) o.grace_ms = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--no-relay")) o.relay = false;
+        else if (!std::strcmp(argv[i], "--relay-delay") && i + 1 < argc) o.relay_delay_ms = std::atoi(argv[++i]);
         else {
-            std::fprintf(stderr, "usage: dcp_lobby [--port N] [--lan] [--quiet] [--grace MS (seat grace, 0 = off)]\n"
+            std::fprintf(stderr, "usage: dcp_lobby [--port N] [--lan] [--quiet] [--grace MS (seat grace, 0 = off)] [--no-relay]\n"
+                                 "                 [--relay-delay MS (hold relayed frames, one way)]\n"
                                  "       dcp_lobby friend <url> <user_dir> <name> [request <code> | accept <account_id>]\n");
             return 2;
         }

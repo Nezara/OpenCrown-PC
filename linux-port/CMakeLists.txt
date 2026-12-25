@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)  # Ubuntu 22.04 stock cmake
 project(OpenCrownLinux C CXX)
-set(OPENCROWN_VERSION "1.4")  # Linux build; versioned separately from the Windows build in ../port
+set(OPENCROWN_VERSION "1.4.1")  # Linux build; versioned separately from the Windows build in ../port
 # Updater end-to-end tests build a fake newer release in a separate build dir (packaging/make-appimage.sh, OC_VERSION).
 if(OPENCROWN_VERSION_OVERRIDE)
   set(OPENCROWN_VERSION "${OPENCROWN_VERSION_OVERRIDE}")
@@ -118,7 +118,7 @@ add_library(dcp_texwatch STATIC src/render/texwatch.cpp)
 target_include_directories(dcp_texwatch PUBLIC src)
 
 # P2P transport under the libSceRudp shim (Carrier interface + own reliable UDP framing); host C++, testable alone.
-add_library(dcp_net STATIC src/net/net.cpp src/net/udp_carrier.cpp src/net/stun.cpp src/net/upnp.cpp src/net/rudp.cpp
+add_library(dcp_net STATIC src/net/net.cpp src/net/udp_carrier.cpp src/net/relay.cpp src/net/stun.cpp src/net/upnp.cpp src/net/rudp.cpp
   src/net/json.cpp src/net/ws.cpp src/net/lobby_client.cpp src/net/lobby_server.cpp src/net/tls.cpp
   src/net/online_check.cpp src/net/identity.cpp src/net/friends.cpp src/net/bug_report.cpp
   src/net/http.cpp src/net/update.cpp src/net/chat.cpp src/net/crypto.cpp)
@@ -264,6 +264,8 @@ target_link_libraries(test_saulob_dialect PRIVATE dcp_net)
 add_test(NAME saulob_dialect COMMAND test_saulob_dialect)
 add_executable(test_touch tests/test_touch.cpp)  # touch screen / Steam Deck input logic (header only)
 add_test(NAME touch COMMAND test_touch)
+add_executable(test_pad_assign tests/test_pad_assign.cpp)  # launcher player controllers -> player map
+add_test(NAME pad_assign COMMAND test_pad_assign)
 add_executable(test_texwatch tests/test_texwatch.cpp)  # concurrent faults on one protected page
 target_link_libraries(test_texwatch PRIVATE dcp_texwatch)
 add_test(NAME texwatch COMMAND test_texwatch)

@@ -3,7 +3,7 @@ project(DragonsCrownPort C CXX)
 if(WIN32)
   enable_language(RC)  # version resources (dcp_add_version_info)
 endif()
-set(OPENCROWN_VERSION "1.4")  # shown in the launcher, compared with GitHub releases by its updater; bump per release
+set(OPENCROWN_VERSION "1.4.1")  # shown in the launcher, compared with GitHub releases by its updater; bump per release
 # Test builds only (updater end-to-end test): -DOPENCROWN_VERSION_OVERRIDE=9.9.9. Never for a release.
 set(OPENCROWN_VERSION_OVERRIDE "" CACHE STRING "Override OPENCROWN_VERSION (updater tests only)")
 if(OPENCROWN_VERSION_OVERRIDE)
@@ -14,6 +14,19 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
+endif()
+# Optional local dependency sources: an untracked tools/ folder next to the source trees (or -DDCP_TOOLS_DIR=...).
+# What is found there is used instead of a download, so a fresh build dir configures offline with no extra flags.
+get_filename_component(_dcp_tools "${CMAKE_CURRENT_SOURCE_DIR}/../tools" ABSOLUTE)
+set(DCP_TOOLS_DIR "${_dcp_tools}" CACHE PATH "Folder with unpacked dependency sources (optional)")
+foreach(_d "FREETYPE=freetype-VER-2-13-3" "MINIUPNPC=miniupnp-miniupnpc_2_2_8" "IMGUI=imgui-1.91.9b")
+  string(REGEX MATCH "^([^=]+)=(.+)$" _m "${_d}")
+  if(NOT FETCHCONTENT_SOURCE_DIR_${CMAKE_MATCH_1} AND EXISTS "${DCP_TOOLS_DIR}/${CMAKE_MATCH_2}")
+    set(FETCHCONTENT_SOURCE_DIR_${CMAKE_MATCH_1} "${DCP_TOOLS_DIR}/${CMAKE_MATCH_2}" CACHE PATH "" FORCE)
+  endif()
+endforeach()
+if(WIN32 AND NOT DCP_SDL3_DIR AND EXISTS "${DCP_TOOLS_DIR}/SDL3-3.4.18/x86_64-w64-mingw32")
+  set(DCP_SDL3_DIR "${DCP_TOOLS_DIR}/SDL3-3.4.18/x86_64-w64-mingw32" CACHE PATH "SDL3 prefix (contains lib/cmake/SDL3)" FORCE)
 endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   add_compile_options(-Wall -Wextra)
@@ -121,7 +134,7 @@ FetchContent_MakeAvailable(miniupnpc)
 target_compile_options(libminiupnpc-static PRIVATE -w)  # third-party
 
 # P2P transport under the libSceRudp shim (Carrier interface + own reliable UDP framing); host C++, testable alone.
-add_library(dcp_net STATIC src/net/net.cpp src/net/udp_carrier.cpp src/net/stun.cpp src/net/upnp.cpp src/net/rudp.cpp src/net/json.cpp src/net/ws.cpp
+add_library(dcp_net STATIC src/net/net.cpp src/net/udp_carrier.cpp src/net/relay.cpp src/net/stun.cpp src/net/upnp.cpp src/net/rudp.cpp src/net/json.cpp src/net/ws.cpp
   src/net/lobby_client.cpp src/net/lobby_server.cpp src/net/tls.cpp src/net/online_check.cpp src/net/identity.cpp
   src/net/friends.cpp src/net/bug_report.cpp src/net/chat.cpp src/net/crypto.cpp)
 target_include_directories(dcp_net PUBLIC src)
@@ -243,6 +256,8 @@ target_link_libraries(test_cpu_compat PRIVATE dcp_loader)
 add_test(NAME cpu_compat COMMAND test_cpu_compat)
 add_executable(test_pad_mapping tests/test_pad_mapping.cpp)  # launcher controller setup lines
 add_test(NAME pad_mapping COMMAND test_pad_mapping)
+add_executable(test_pad_assign tests/test_pad_assign.cpp)  # launcher player controllers -> player map
+add_test(NAME pad_assign COMMAND test_pad_assign)
 add_executable(test_save_check tests/test_save_check.cpp)  # launcher check for unreadable (encrypted) saves
 add_test(NAME save_check COMMAND test_save_check)
 add_executable(test_lobby_server tests/test_lobby_server.cpp)  # launcher Server choice: ini migration, URL + dialect

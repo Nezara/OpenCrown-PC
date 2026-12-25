@@ -63,6 +63,7 @@
 #include "net/carrier.h"
 #include "net/chat.h"
 #include "net/lobby_client.h"
+#include "net/relay.h"
 #include "net/rudp.h"
 #include "net/stun.h"
 #include "net/upnp.h"
@@ -175,9 +176,14 @@ std::string g_reported_ip;           // "" = lobby uses the connection's address
 std::string g_your_ip;               // our address as the lobby sees it (hello your_ip)
 bool g_lobby_local = false;          // lobby saw us on a loopback/private address: LAN play, keep local endpoints
 bool g_endpoint_inflight = false;
-uint64_t g_bound_ms = 0;             // when we first saw the P2P socket bound
+uint64_t g_bound_ms = 0;             // when we first saw the current P2P socket bound
+int32_t g_bound_sock = -1;
+bool g_reported_stun = false;        // the reported endpoint is the STUN one (not a UPnP mapping, which is ours alone)
+int g_port_moves = 0;                // times we left a UDP port a housemate also had (this run)
+constexpr uint64_t kSharedEndpointHoldMs = 8000;  // Established waits this long for a member to leave a shared endpoint
 constexpr uint64_t kSignalSettleMs = 1000;    // a peer's endpoint must be stable this long before Established
 constexpr uint64_t kEndpointWaitMs = 8000;    // max wait for our own STUN before Established anyway
+constexpr uint64_t kUpnpWaitMs = 4000;        // max wait for the UPnP mapping before the STUN endpoint is reported
 // current room
 uint64_t g_room = 0;
 uint16_t g_me = 0, g_owner = 0;
@@ -193,9 +199,26 @@ std::vector<PresenceFriend> g_fl_result;
 
 LobbyClient& lobby() { return LobbyClient::instance(); }
 
+// Member a joined the room after member b (lobby join time; the member id settles a tie). Caller holds g_mu.
+bool joined_after(uint16_t a, uint16_t b) {
+    auto ia = g_members.find(a), ib = g_members.find(b);
+    int64_t ta = ia == g_members.end() ? 0 : ia->second.join_ms, tb = ib == g_members.end() ? 0 : ib->second.join_ms;
+    return ta != tb ? ta > tb : a > b;
+}
+
 uint16_t configured_udp_port() {  // what sceNetBind will use (hle/net.cpp): DCP_NET_PORT or the game's 3658
     if (const char* e = std::getenv("DCP_NET_PORT"); e && *e) return uint16_t(std::atoi(e));
+    if (uint16_t o = net::port_override()) return o;
     return 3658;
+}
+
+// $DCP_RELAY=0: never ask our lobby for the relay (behaves like a build without it).
+bool relay_wanted() {
+    static const bool on = [] {
+        const char* e = std::getenv("DCP_RELAY");
+        return !(e && *e == '0');
+    }();
+    return on;
 }
 
 // Microsecond tick since 0001-01-01 (SceRtcTick) from Unix ms.
@@ -441,7 +464,25 @@ Json hello_body() {
     h["account_id"] = net::u64_str(id.account_id);
     if (!id.secret.empty()) h["secret"] = id.secret;  // verified account: friends see us online / in our room
     h["udp_port"] = int(configured_udp_port());
+    if (relay_wanted()) h["relay"] = 1;  // P2P fallback through the lobby (net/relay.h); older lobbies ignore it
     return h;
+}
+
+// Our lobby's hello reply: "relay" {v, batch_ms, bytes_per_s, max_frame} only when it has the op and we asked.
+void take_relay_caps(const Json& reply) {
+    if (m2_saulob::active()) return;
+    const Json& r = reply.get("relay");
+    net::relay::ServerCaps c;
+    c.on = relay_wanted() && r.is_object() && r.get("v").as_int(0) == net::relay::kVersion;
+    if (c.on) {
+        c.batch_ms = int(r.get("batch_ms").as_int(c.batch_ms));
+        c.bytes_per_s = int(r.get("bytes_per_s").as_int(c.bytes_per_s));
+        c.max_frame = int(r.get("max_frame").as_int(c.max_frame));
+    }
+    net::relay::global().set_server(c);
+    net::relay::global().set_paused(false);
+    std::fprintf(stderr, "MATCHING2 lobby relay: %s\n", c.on ? "offered (fallback for P2P links)" :
+                 relay_wanted() ? "not offered by this lobby" : "off (DCP_RELAY=0)");
 }
 
 void send_hello_locked() {
@@ -452,6 +493,10 @@ void send_hello_locked() {
     // Our hello carries the UDP port; the shared lobby's does not (`udp` after every bind tells it).
     g_reported_port = m2_saulob::active() ? 0 : udp;
     m2_saulob::install_relay();
+    if (!m2_saulob::active() && relay_wanted()) {  // our lobby: 'DCR' relay frames (net/relay.h)
+        lobby().set_binary_handler([](const uint8_t* p, size_t n) { net::relay::global().receive(p, n); });
+        net::relay::global().set_sender([](const uint8_t* f, size_t n) { return lobby().send_binary(f, n); });
+    }
     issue(Kind::Hello, "hello", hello_body(), nullptr, 0);
     std::fprintf(stderr, "MATCHING2 hello -> %s as %s (account %llu, udp %u)\n", lobby().url().c_str(),
                  id.online_id.c_str(), (unsigned long long)id.account_id, udp);
@@ -461,6 +506,7 @@ void send_hello_locked() {
 // per connection - endpoint (re-signals the room; peers keep their first endpoint) and presence.
 void finish_reconnect_locked() {
     g_link_lost = false;
+    net::relay::global().set_paused(false);
     lobby().resume_traffic();
     g_reported_port = 0, g_reported_ip.clear(), g_endpoint_inflight = false;
     g_last_external.clear(), g_last_internal.clear();
@@ -726,6 +772,7 @@ void matching2_pump() {
                 if (g_lobby_down) continue;
                 g_link_lost = true;
                 g_endpoint_inflight = false;
+                net::relay::global().set_paused(true);  // links on the relay try direct until the seat is back
                 m2_saulob::on_lost();
                 std::fprintf(stderr, "MATCHING2 lobby link lost, reconnecting (room %llu, member 0x%x)\n",
                              (unsigned long long)g_room, g_me);
@@ -741,6 +788,7 @@ void matching2_pump() {
                 g_lobby_down = true;
                 g_link_lost = false;
                 g_last_external.clear(), g_last_internal.clear();
+                net::relay::global().set_server({});
                 std::fprintf(stderr, "MATCHING2 lobby link down\n");
                 if (g_room && g_room_cb) {
                     RoomCb cb = g_room_cb;
@@ -768,6 +816,8 @@ void matching2_pump() {
                     if (m.err == 0) {
                         g_your_ip = m.body.get("your_ip").as_string();
                         g_lobby_local = net::stun::is_private_or_loopback(ip_from(g_your_ip));
+                        take_relay_caps(m.body);
+                        net::relay::global().set_paused(true);  // until the seat is resumed (or none to resume)
                     }
                     if (m.err == 0 && g_room) {
                         Json b;
@@ -818,6 +868,7 @@ void matching2_pump() {
                     if (g_hello_ok) {
                         g_your_ip = m.body.get("your_ip").as_string();
                         g_lobby_local = net::stun::is_private_or_loopback(ip_from(g_your_ip));
+                        take_relay_caps(m.body);
                     }
                     std::fprintf(stderr, "MATCHING2 hello %s (err 0x%x)%s\n", g_hello_ok ? "ok" : "FAILED", uint32_t(m.err),
                                  g_hello_ok ? (" your_ip " + m.body.get("your_ip").as_string()).c_str() : "");
@@ -1028,10 +1079,12 @@ void matching2_pump() {
                 }
                 if (id != g_me && port && (ip || !m2_saulob::active()))
                     net::rudp::punch(ip, port);  // open our NAT towards it now (hole punching)
+                if (id != g_me && !m2_saulob::active())  // the lobby adds "relay": 1 when that member's build has it
+                    net::relay::global().set_peer(id, b.get("relay").as_int(0) == 1);
                 if (id != g_me && m2_saulob::active())
                     m2_saulob::on_signal(b, g_reported_ip.empty() ? g_your_ip : g_reported_ip);
-                std::fprintf(stderr, "MATCHING2 signal: member 0x%x at %s:%lld\n", id, b.get("ip").as_string().c_str(),
-                             (long long)b.get("port").as_int());
+                std::fprintf(stderr, "MATCHING2 signal: member 0x%x at %s:%lld%s\n", id, b.get("ip").as_string().c_str(),
+                             (long long)b.get("port").as_int(), b.get("relay").as_int(0) == 1 ? " (relay capable)" : "");
                 for (const auto& [oid, o] : g_signals)  // two PCs behind one router claiming one port: only one is reachable
                     if (oid != id && oid != g_me && id != g_me && port && o.ip_be == ip && o.port_be == port)
                         std::fprintf(stderr, "MATCHING2 members 0x%x and 0x%x share one public endpoint %s:%lld\n", oid, id,
@@ -1071,7 +1124,10 @@ void matching2_pump() {
                     s_seen_port = port, s_seen_room = g_room;
                 }
             }
-            if (port && !g_bound_ms) g_bound_ms = GetTickCount64();
+            // Per socket: every room binds a new one, and each must wait for its own STUN / UPnP answer (a peer keeps
+            // the first endpoint it is told).
+            int32_t sock = port ? net::rudp::bound_socket() : -1;
+            if (sock != g_bound_sock) g_bound_sock = sock, g_bound_ms = sock >= 0 ? GetTickCount64() : 0;
             uint32_t pip = 0;
             uint16_t pport = 0;
             auto st = port ? net::rudp::public_endpoint(&pip, &pport) : net::Carrier::StunState::Idle;
@@ -1080,20 +1136,34 @@ void matching2_pump() {
             // send the local port, and a peer that settles before the STUN update keeps that wrong endpoint.
             bool stun_pending = st == net::Carrier::StunState::Running ||
                                 (st == net::Carrier::StunState::Idle && !g_lobby_local);
-            bool waiting = (stun_pending || up.state == net::upnp::State::Pending) &&
-                           GetTickCount64() - g_bound_ms < kEndpointWaitMs;
+            // A router with UPnP answers the search within its 2 s reply window; without one the search runs ~8 s,
+            // most of the time the game gives a P2P connect. A mapping that comes later is reported then.
+            const uint64_t bound_for = GetTickCount64() - g_bound_ms;
+            bool waiting = (stun_pending && bound_for < kEndpointWaitMs) ||
+                           (up.state == net::upnp::State::Pending && bound_for < kUpnpWaitMs);
             std::string want_ip;
             uint16_t want_port = port;
             const char* how = g_lobby_local ? "LAN lobby" : "no STUN/UPnP";
             // A UPnP mapping with a public WAN address accepts unsolicited packets (works even against a peer behind
             // a symmetric NAT), so it wins over the STUN mapping; behind double NAT the STUN mapping is the real one.
             uint32_t up_ip = up.state == net::upnp::State::Mapped ? ip_from(up.ext_ip) : 0;
+            // It is also the only port that is surely ours: with two PCs in one home the router can show both the same
+            // STUN port (bug reports 37-39), and packets to it reach the PC that owns the UPnP mapping.
+            bool stun_done = st == net::Carrier::StunState::Done;
             if (port && !g_lobby_local && up_ip && !net::stun::is_private_or_loopback(up_ip))
                 want_ip = up.ext_ip, want_port = up.ext_port, how = "UPnP";
-            else if (port && !g_lobby_local && st == net::Carrier::StunState::Done)
+            else if (port && !g_lobby_local && stun_done)
                 want_ip = net::stun::ip_str(pip), want_port = ntohs(pport), how = "STUN";
             if (port && !waiting && (want_port != g_reported_port || want_ip != g_reported_ip)) {
                 g_reported_port = want_port, g_reported_ip = want_ip;
+                g_reported_stun = !want_ip.empty() && want_ip != up.ext_ip;
+                net::set_own_endpoint(ip_from(want_ip.empty() ? g_your_ip : want_ip), htons(want_port));
+                // Ports apart from the addresses: a bug report's log has every a.b.c.d:port replaced.
+                std::fprintf(stderr, "MATCHING2 endpoint candidates (local UDP %u, %llu ms after the bind): STUN %s port "
+                             "%u (%s), UPnP %s port %u (%s)\n", port, (unsigned long long)bound_for,
+                             stun_done ? net::stun::ip_str(pip).c_str() : "-", stun_done ? ntohs(pport) : 0,
+                             stun_done ? "done" : "none", up_ip ? up.ext_ip.c_str() : "-", up_ip ? up.ext_port : 0,
+                             up.message.c_str());
                 Json e;
                 e["port"] = int(want_port);
                 if (!want_ip.empty()) e["ip"] = want_ip;
@@ -1109,6 +1179,31 @@ void matching2_pump() {
                 issue(Kind::Endpoint, "endpoint", e, nullptr, 0);
             }
             endpoint_final = port && !waiting && !g_endpoint_inflight;
+            // Two PCs in one home, no UPnP: the router can give both the same public port (each from local 3658), and
+            // then nobody outside can reach them separately. The one that joined later moves to another local port
+            // (taken from its LAN address, so two PCs do not pick the same) and reports the new endpoint. Not on the
+            // shared lobby: there such members are reached through its relay.
+            const char* fixed = std::getenv("DCP_NET_PORT");
+            if (endpoint_final && g_room && g_reported_stun && g_port_moves < 2 && !(fixed && *fixed) &&
+                !m2_saulob::active()) {
+                uint32_t my_ip = ip_from(g_reported_ip);
+                for (auto& [id, s] : g_signals) {
+                    if (id == g_me || !g_members.count(id) || s.ip_be != my_ip || s.port_be != htons(g_reported_port) ||
+                        !joined_after(g_me, id))
+                        continue;
+                    uint16_t np = uint16_t(3700 + (ntohl(net::stun::default_route_ip()) & 0xff));
+                    if (np == port) np = uint16_t(np + 256);
+                    ++g_port_moves;
+                    std::fprintf(stderr, "MATCHING2 member 0x%x has our public endpoint (same home, no UPnP mapping): "
+                                 "moving from UDP port %u to %u\n", id, port, np);
+                    net::set_port_override(np);
+                    calls.push_back([np] {
+                        if (!net::rudp::rebind_idle(np)) std::fprintf(stderr, "MATCHING2 could not move to UDP %u\n", np);
+                    });
+                    g_bound_sock = -2, endpoint_final = false;  // wait for the new socket's STUN / UPnP
+                    break;
+                }
+            }
         }
         m2_saulob::sync_room(g_room && !g_lobby_down);  // out of the room: the 'DN' key and peers go
         // Room chat (net/chat.h): what the player typed goes out while we hold a seat and the link is up.
@@ -1129,6 +1224,18 @@ void matching2_pump() {
                 // Wait until our own public endpoint reached the lobby (the peer must be able to answer our SYNs) and
                 // the peer's endpoint stopped changing (its STUN update may follow the join-time signal).
                 if (!endpoint_final || now - s.changed_ms < kSignalSettleMs) continue;
+                // A member told with the same endpoint as an earlier one (or as ours) is about to move (above): do not
+                // hand the game an endpoint that leads to somebody else. After the hold, as before.
+                if (!m2_saulob::active() && now - s.changed_ms < kSharedEndpointHoldMs) {
+                    bool shared = g_reported_port && s.port_be == htons(g_reported_port) &&
+                                  s.ip_be == ip_from(g_reported_ip.empty() ? g_your_ip : g_reported_ip) &&
+                                  joined_after(id, g_me);
+                    for (auto& [oid, o] : g_signals)
+                        if (oid != id && oid != g_me && g_members.count(oid) && o.ip_be == s.ip_be &&
+                            o.port_be == s.port_be && (o.delivered || joined_after(id, oid)))
+                            shared = true;
+                    if (shared) continue;
+                }
                 s.delivered = true;
                 uint32_t addr_ip = s.ip_be;
                 uint16_t addr_port = s.port_be;

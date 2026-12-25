@@ -12,6 +12,8 @@ struct LobbyServerOptions {
     bool loopback_only = true;      // bind 127.0.0.1 (false: 0.0.0.0 for LAN tests)
     bool verbose = true;            // log every message to stderr
     int grace_ms = 30000;           // seat grace after a verified socket drops (lobby_protocol.md 1.1); 0 = leave at once
+    bool relay = true;              // the 'DCR' relay op (net/relay.h); false = an older lobby
+    int relay_delay_ms = 0;         // hold every relayed frame this long (a far away lobby; tests)
 };
 
 class LobbyServer {

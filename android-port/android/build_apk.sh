@@ -26,7 +26,7 @@ KEYALIAS="${DCP_KEY_ALIAS:-opencrown}"
 for f in "$KEYSTORE" "$KEYPASS"; do
   [ -f "$f" ] || { echo "signing key missing: $f (restore the OpenCrown key backup; not generating one)" >&2; exit 1; }
 done
-OUT="$ROOT/build-android"
+OUT="${DCP_APK_OUT:-$ROOT/build-android}"  # DCP_APK_OUT: another build dir (C:/... form)
 APK="$OUT/OpenCrownMobile.apk"
 
 echo "== native (NDK, arm64-v8a)"

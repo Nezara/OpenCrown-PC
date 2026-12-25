@@ -1120,9 +1120,83 @@ __attribute__((noinline)) void run() noexcept {
     }
 }
 
+// After a camp: every 5 s for 5 min one line with each NPC slot's actor state / position, how long it has stood still
+// (and how far the first human moved meanwhile), HP, info and brain levels, brain flag +0x696, cursor hidden/grip/held.
+// Diagnostics for reports of allies that stop after a camp; DCP_NPC_AFTER_CAMP=0 turns it off.
+struct Still {
+    float x, y, hx;
+    uint8_t st;
+    uint64_t since;
+};
+Still g_still[4];
+bool g_in_camp = false;
+uint64_t g_after_until = 0, g_after_next = 0;
+
+void after_camp(uint64_t act) {
+    static const bool off = [] { const char* e = std::getenv("DCP_NPC_AFTER_CAMP"); return e && *e == '0'; }();
+    if (off || !readable(act + 0x108, 4)) return;
+    const int32_t round = rd<int32_t>(act + 0x108);
+    const uint64_t vb = dcp::hle::vblank_count_public();
+    if (round >= 11 && round <= 13) {
+        g_in_camp = true;
+        return;
+    }
+    if (g_in_camp) {
+        g_in_camp = false, g_after_until = vb + 18000, g_after_next = vb + 60;
+        std::memset(g_still, 0, sizeof g_still);
+        out("[npc-after] camp over (vblank %llu, round %d): NPC slots every 5 s for 5 min\n", (unsigned long long)vb, round);
+    }
+    if (vb >= g_after_until || vb < g_after_next) return;
+    g_after_next = vb + 300;
+    const uint64_t sc = rd<uint64_t>(g_base + kGameSys);
+    if (!readable(sc, 0x100)) return;
+    const uint64_t pm = rd<uint64_t>(sc + 0x80), om = rd<uint64_t>(sc + 0x90);
+    if (!readable(pm, 4 * 0x23b0 + 0x100) || !readable(om, 0x200)) return;
+    const uint32_t npc = rd<uint32_t>(g_base + kNpcMask);
+    float hx = 0;
+    for (int i = 0; i < 4; ++i) {  // the first human's x
+        const uint64_t s = pm + uint64_t(i) * 0x23b0, o = rd<uint64_t>(om + 0x120 + i * 0x20);
+        if (rd<int32_t>(s + 0x2288) != -1 && !(rd<uint32_t>(s + 0x228c) & npc) && readable(o, 0x400)) {
+            hx = rd<float>(o + 0x3f0);
+            break;
+        }
+    }
+    char line[900];
+    int at = std::snprintf(line, sizeof line, "[npc-after] vb %llu r%d", (unsigned long long)vb, round);
+    const auto add = [&](const char* f, auto... a) {
+        if (at > 0 && at < int(sizeof line)) at += std::snprintf(line + at, sizeof line - at, f, a...);
+    };
+    for (int i = 0; i < 4; ++i) {
+        const uint64_t s = pm + uint64_t(i) * 0x23b0;
+        const uint32_t fl = rd<uint32_t>(s + 0x228c);
+        if (rd<int32_t>(s + 0x2288) == -1 || !(fl & npc)) continue;
+        const uint64_t o = rd<uint64_t>(om + 0x120 + i * 0x20);
+        if (!readable(o, 0xa00)) {
+            add(" | p%d noobj", i);
+            continue;
+        }
+        const float x = rd<float>(o + 0x3f0), y = rd<float>(o + 0x3f4);
+        const uint8_t st = rd<uint8_t>(o + 0x103);
+        Still& w = g_still[i];
+        if (!w.since || std::fabs(x - w.x) + std::fabs(y - w.y) > 3.f || st != w.st) w = {x, y, hx, st, vb};
+        add(" | p%d f%x st %02x pos %.0f,%.0f still %.0fs (human %+.0f)", i, fl, st, x, y, double(vb - w.since) / 60.0, double(hx - w.hx));
+        const uint64_t ai = rd<uint64_t>(o + 0x9b8);
+        if (!readable(ai, 0xb10)) continue;
+        add(" hp %d/%.0f lv %02x%02x%02x%02x", rd<int32_t>(ai + 0xb0), double(rd<float>(ai + 0x104)), rd<uint8_t>(ai + 0x5b), rd<uint8_t>(ai + 0x5c),
+            rd<uint8_t>(ai + 0x5d), rd<uint8_t>(ai + 0x5e));
+        const uint64_t br = rd<uint64_t>(ai + 0xb08);
+        if (readable(br, 0x698))
+            add(" br %02x%02x%02x%02x f696 %02x", rd<uint8_t>(br + 0x5b), rd<uint8_t>(br + 0x5c), rd<uint8_t>(br + 0x5d), rd<uint8_t>(br + 0x5e),
+                rd<uint8_t>(br + 0x696));
+        const uint64_t c = rd<uint64_t>(om + 0x1a0 + i * 0x20);
+        if (readable(c, 0x3918)) add(" cur %u/%u/%d", rd<uint8_t>(c + 0x38cc), rd<uint8_t>(c + 0x38f8), rd<uint64_t>(c + 0x3910) != 0);
+    }
+    std::fprintf(stderr, "%s\n", line);
+}
+
 // Win64 body behind a cleanup-free SysV entry (loader/README.md, MinGW SEH gotcha).
 __attribute__((noinline)) void tick(uint64_t act) noexcept {
-    if (g_on) run();
+    if (g_on) run(), after_camp(act);
     if (g_frame) g_frame(act);
 }
 DCP_SYSV void tick_sysv(uint64_t act) { tick(act); }

@@ -91,10 +91,22 @@ void set_peer_address(uint16_t member_id, uint32_t ip_be, uint16_t port_be);
 void clear_peer_address(uint16_t member_id);
 void clear_peer_addresses();
 bool get_peer_address(uint16_t member_id, uint32_t* ip_be, uint16_t* port_be);
+// Members told with this endpoint, lowest id first (two in one home can share one). For the relay: a carrier finds
+// the lobby seat behind the address the game connects to.
+std::vector<uint16_t> members_at(uint32_t ip_be, uint16_t port_be);
 // LAN candidate of a member behind the same NAT as us (lobby signal local_ip/local_port, net.md 11.1): a carrier
 // connecting to that member's public endpoint also sends its SYNs to the candidate and keeps whichever answers. Cleared
 // with the member's peer address.
 void set_peer_alt(uint16_t member_id, uint32_t pub_ip_be, uint16_t pub_port_be, uint32_t alt_ip_be, uint16_t alt_port_be);
 bool get_alt_address(uint32_t pub_ip_be, uint16_t pub_port_be, uint32_t* alt_ip_be, uint16_t* alt_port_be);
+// Our own endpoint as the lobby hands it to the other members (0 = not known). Carriers put it in their SYN / SYNACK so
+// a peer that sees us arrive from another port (NAT mapped us elsewhere) can still tell which member we are, also
+// when two members share one public address.
+// Local UDP port for the next P2P sockets instead of the game's 3658 (0 = none): set once we moved off a port that a
+// second PC in the same home also uses, so later rooms start on the free one.
+void set_port_override(uint16_t port);
+uint16_t port_override();
+void set_own_endpoint(uint32_t ip_be, uint16_t port_be);
+bool get_own_endpoint(uint32_t* ip_be, uint16_t* port_be);
 
 }  // namespace dcp::net

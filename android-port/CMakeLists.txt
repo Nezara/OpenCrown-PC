@@ -10,6 +10,22 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
+# Optional local dependency sources: an untracked tools/ folder next to the source trees (or -DDCP_TOOLS_DIR=...).
+# What is found there is used instead of a download, so a fresh build dir configures offline with no extra flags.
+get_filename_component(_dcp_tools "${CMAKE_CURRENT_SOURCE_DIR}/../tools" ABSOLUTE)
+set(DCP_TOOLS_DIR "${_dcp_tools}" CACHE PATH "Folder with unpacked dependency sources (optional)")
+foreach(_d "BOOST=boost-1.86.0" "DYNARMIC=dynarmic-1fcd216467c889644921db949c218cf46f59ff3b" "FREETYPE=freetype-VER-2-13-3" "VULKAN_HEADERS=vulkan-headers-1.3.296" "SPIRV_HEADERS=spirv-headers-1.3.296.0" "SPIRV_TOOLS=spirv-tools-1.3.296.0" "MBEDTLS=mbedtls-3.6.2" "MINIUPNPC=miniupnp-miniupnpc_2_2_8")
+  string(REGEX MATCH "^([^=]+)=(.+)$" _m "${_d}")
+  if(NOT FETCHCONTENT_SOURCE_DIR_${CMAKE_MATCH_1} AND EXISTS "${DCP_TOOLS_DIR}/${CMAKE_MATCH_2}")
+    set(FETCHCONTENT_SOURCE_DIR_${CMAKE_MATCH_1} "${DCP_TOOLS_DIR}/${CMAKE_MATCH_2}" CACHE PATH "" FORCE)
+  endif()
+endforeach()
+if(WIN32 AND NOT DCP_SDL3_DIR AND EXISTS "${DCP_TOOLS_DIR}/SDL3-3.4.18/x86_64-w64-mingw32")
+  set(DCP_SDL3_DIR "${DCP_TOOLS_DIR}/SDL3-3.4.18/x86_64-w64-mingw32" CACHE PATH "SDL3 prefix (contains lib/cmake/SDL3)" FORCE)
+endif()
+if(ANDROID AND NOT DCP_SDL3_SOURCE AND EXISTS "${DCP_TOOLS_DIR}/SDL3-3.4.18/CMakeLists.txt")
+  set(DCP_SDL3_SOURCE "${DCP_TOOLS_DIR}/SDL3-3.4.18" CACHE PATH "SDL3 source tree (release 3.4.18)" FORCE)
+endif()
 if(MINGW)
   add_link_options(-static)  # self-contained tools; no MinGW runtime DLLs needed on PATH
 endif()
@@ -201,7 +217,7 @@ endforeach()
 # identity, friends, local mock lobby. Winsock on the Windows dev host, BSD sockets on Android (net/sock.h). The game's
 # SceNet / SceNpMatching2 / SceLibRudp HLE (src/hle/net.cpp, matching2.cpp) runs on it.
 find_package(Threads REQUIRED)
-add_library(dcp_net STATIC src/net/sock.cpp src/net/net.cpp src/net/udp_carrier.cpp src/net/stun.cpp src/net/upnp.cpp
+add_library(dcp_net STATIC src/net/sock.cpp src/net/net.cpp src/net/udp_carrier.cpp src/net/relay.cpp src/net/stun.cpp src/net/upnp.cpp
   src/net/rudp.cpp src/net/json.cpp src/net/ws.cpp src/net/lobby_client.cpp src/net/lobby_server.cpp src/net/tls.cpp
   src/net/online_check.cpp src/net/identity.cpp src/net/friends.cpp src/net/bug_report.cpp src/net/chat.cpp
   src/net/crypto.cpp src/net/dn_carrier.cpp src/net/dn_peers.cpp src/net/saulob_dialect.cpp)
